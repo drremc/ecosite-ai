@@ -19,6 +19,7 @@ from experience import make_demo, next_site_name, wizard_step, best_preliminary_
 from report_pdf import build_one_page_report
 from native_plants import native_plant_shortlist
 from wildlife import wildlife_html
+from community_search import lookup_community, map_widget_key
 from restoration import (
     analyze_restoration_area, make_restoration_plan, plan_markdown,
     validate_restoration_area,
@@ -153,13 +154,28 @@ st.markdown(
     [data-testid="stMain"] table td {background:#fff;color:var(--ink) !important;}
     [data-testid="stMain"] table :is(th,td) {border-color:#a8bfb1 !important;}
 
+    .restore-next {background:#eff9ee;border:2px solid #24825b;border-radius:15px;
+      color:#143b2d !important;padding:18px 20px;margin:16px 0;font-size:1.04rem;
+      line-height:1.7;}
+    .restore-next strong {display:block;font-size:1.15rem;color:#124834 !important;}
+    .restore-next a {display:block;font-size:1.06rem;font-weight:850;color:#084c38 !important;
+      text-decoration:underline;margin-top:5px;}
     /* Restoration planner — high contrast, compatible with light/dark browser settings. */
-    .restore-hero {background:#e5f2e9;border:2px solid #9fbea9;
+    .restore-hero {background:#e0f5e7;border:3px solid #116a50;
       border-radius:16px;padding:21px 23px;margin:14px 0 18px;color:#15372a !important;}
     .restore-hero .kicker {font-size:.9rem;letter-spacing:.09em;text-transform:uppercase;
       font-weight:850;color:#19503b !important;margin-bottom:8px;}
-    .restore-hero h3 {font-size:1.42rem;color:#13382b !important;margin:0 0 8px;}
-    .restore-hero p {font-size:1.05rem;line-height:1.65;color:#244438 !important;margin:0;}
+    .restore-hero h3 {font-size:1.68rem;color:#11392b !important;margin:0 0 9px;}
+    .restore-hero p {font-size:1.07rem;line-height:1.7;color:#193d30 !important;margin:0;}
+    .restore-hero .restore-prompt {display:inline-block;background:#fff;border:1px solid #49916e;
+      border-radius:99px;padding:6px 13px;margin-bottom:10px;font-size:.87rem;
+      color:#164d37 !important;font-weight:850;}
+    [data-testid="stMain"] .st-key-restoration_launch button {
+      background:#0d563e !important;color:#ffffff !important;border:3px solid #0d563e !important;
+      font-size:1.18rem !important;font-weight:850 !important;min-height:3.7rem !important;
+      box-shadow:0 4px 0 #0a392c !important;}
+    [data-testid="stMain"] .st-key-restoration_launch button :is(p,span) {color:#ffffff !important;}
+    [data-testid="stMain"] .st-key-restoration_launch button:hover {background:#0a422f !important;}
     .restoration-stat {background:#ffffff;border:1px solid #9ebcad;border-radius:15px;
       padding:16px 18px;min-height:140px;}
     .restoration-stat .value {font-size:2.15rem;font-weight:850;color:#134b36 !important;}
@@ -639,6 +655,8 @@ for key, default in (
     ("zoom", 12),
     ("community", "Cedar Falls, Iowa"),
     ("state", "Iowa"),
+    ("map_revision", 0),
+    ("community_found_notice", None),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
@@ -646,18 +664,8 @@ for key, default in (
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def geocode(place: str):
-    response = requests.get(
-        "https://nominatim.openstreetmap.org/search",
-        params={"q": place + ", USA", "format": "jsonv2", "addressdetails": 1, "limit": 1},
-        headers={"User-Agent": "EcoSite educational demonstration (Streamlit mapping application)"},
-        timeout=15,
-    )
-    response.raise_for_status()
-    data = response.json()
-    if not data:
-        raise ValueError("No matching community found. Include city and state.")
-    address = data[0].get("address") or {}
-    return [float(data[0]["lat"]), float(data[0]["lon"])], address.get("state")
+    """Find a US town center with backup lookup (never a parcel)."""
+    return lookup_community(place)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -721,10 +729,13 @@ def site_card(site: dict, result: dict, state: str | None = None) -> str:
 with st.sidebar:
     st.markdown('<div class="brand">🌿 EcoSite AI</div><div class="brand-caption">Biodiversity site explorer</div>', unsafe_allow_html=True)
     st.markdown('### Find a community')
-    query = st.text_input('City and state', st.session_state.community,
-        help='Start with a U.S. city, such as Cedar Falls, Iowa.')
-    if st.button('Find community', use_container_width=True):
+    with st.form('find_community_form'):
+        query = st.text_input('City and state', st.session_state.community,
+            help='Enter a US city and state, e.g. Cedar Falls, Iowa.')
+        submitted = st.form_submit_button('🔎 Find community', type='primary', use_container_width=True)
+    if submitted:
         try:
+            st.session_state.community_found_notice = None
             new_center, new_state = geocode(query.strip())
             st.session_state.sites = []
             st.session_state.results = {}
@@ -734,9 +745,14 @@ with st.sidebar:
             st.session_state.center, st.session_state.state = new_center, new_state
             st.session_state.community = query.strip()
             st.session_state.zoom = 12
+            st.session_state.map_revision += 1
+            st.session_state.community_found_notice = f"Map centered on {query.strip()}. Draw new rectangles to compare sites."
             st.rerun()
         except Exception as exc:
             show_helpful_error('town', exc)
+    if st.session_state.community_found_notice:
+        show_notice('success', st.session_state.community_found_notice, title='Community found')
+    st.caption('Search services: OpenStreetMap Nominatim, with Photon backup. Results locate town centers, not available parcels.')
     st.divider()
     st.markdown('### How it works')
     st.markdown('**1. Choose locations:** Draw 2–5 rectangles on the map.')
@@ -744,7 +760,7 @@ with st.sidebar:
     st.markdown('**3. Explore restoration (optional):** Investigate habitat improvements.')
     st.divider()
     st.markdown('<p class="sidebar-help">Only two layers are currently analyzed: USGS land cover and USFWS mapped aquatic habitats. The tool does not certify safe building locations.</p>', unsafe_allow_html=True)
-    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 11</p>', unsafe_allow_html=True)
+    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 12</p>', unsafe_allow_html=True)
 
 st.markdown(
     '''<div class="hero">
@@ -782,6 +798,7 @@ if st.session_state.is_demo:
         st.session_state.zoom = previous.get('zoom',12)
         st.session_state.state = previous.get('state','Iowa')
         st.session_state.demo_return = None
+        st.session_state.map_revision += 1
         clear_restoration()
         st.rerun()
 else:
@@ -798,6 +815,7 @@ else:
         st.session_state.zoom = 12
         st.session_state.community = 'Cedar Falls area — fictional example'
         st.session_state.state = 'Iowa'
+        st.session_state.map_revision += 1
         clear_restoration()
         st.rerun()
 
@@ -868,7 +886,7 @@ with left:
     folium.LayerControl(collapsed=True).add_to(m)
     map_response = st_folium(
         m, height=510, use_container_width=True,
-        key=f"ecosite_map_{len(st.session_state.sites)}_{int(st.session_state.is_demo)}",
+        key=map_widget_key(st.session_state.map_revision, len(st.session_state.sites), st.session_state.is_demo),
         returned_objects=["last_active_drawing"],
     )
     drawn = (map_response or {}).get("last_active_drawing")
@@ -978,6 +996,11 @@ if st.session_state.results:
     if st.session_state.is_demo:
         show_notice('warning', 'DEMONSTRATION ONLY: the following grades and measurements are synthetic, not live environmental evidence.')
     st.markdown('<div class="grade-grid">' + ''.join(site_card(s, r, st.session_state.state) for s, r in completed) + '</div>',unsafe_allow_html=True)
+    if not st.session_state.is_demo:
+        st.markdown('''<div class="restore-next"><strong>🌱 Next: help nature recover.</strong>
+        Explore native planting and restoration opportunities after comparing sites.
+        <a href="#restoration-planner">Jump to the optional Restoration Planner ↓</a></div>''',
+        unsafe_allow_html=True)
 
     report=[]
     for site,result in completed:
@@ -1062,10 +1085,17 @@ if st.session_state.results and st.session_state.is_demo:
 
 if st.session_state.results and len(st.session_state.sites) >= 2 and not st.session_state.is_demo:
     st.divider()
-    st.markdown('''<div class="restore-hero"><div class="kicker">Optional / Phase 2</div>
-       <h3>Explore a biodiversity restoration plan</h3>
-       <p>After comparing places to build, investigate how your community could protect or restore habitat on nearby land or on one of the other candidate sites. The planner uses mapped land cover to suggest actions to investigate — it does <strong>not</strong> calculate a certified biodiversity offset or erase damage from building.</p></div>''', unsafe_allow_html=True)
-    st.toggle('Open the optional Restoration Planner', key='restoration_enabled')
+    st.markdown('''<div id="restoration-planner" class="restore-hero"><div class="restore-prompt">🌱 OPTIONAL NEXT STEP · RESTORATION</div>
+       <h3>Help nature recover — plan habitat restoration</h3>
+       <p>Choose land near the proposed building or one of the other candidate sites. Explore site-appropriate native plants and ways to improve habitat. Restoration ideas are preliminary and do <strong>not</strong> cancel out a construction site's environmental grade.</p></div>''', unsafe_allow_html=True)
+    if st.button(
+        '▲ Close Restoration Planner' if st.session_state.restoration_enabled else
+        '🌿 Open Restoration Planner — Explore native planting options',
+        type='secondary' if st.session_state.restoration_enabled else 'primary',
+        use_container_width=True, key='restoration_launch',
+    ):
+        st.session_state.restoration_enabled = not st.session_state.restoration_enabled
+        st.rerun()
     if st.session_state.restoration_enabled:
         with st.container(border=True):
             sites_by_id = {site['id']: site for site in st.session_state.sites}
