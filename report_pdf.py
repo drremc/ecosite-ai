@@ -202,6 +202,17 @@ def build_one_page_report(sites: list[dict], results: dict, *, community: str,
         else:
             para(c,'Plant list pending: select site sunlight and soil moisture to get region-appropriate candidates.',
                  34,rest_top-53,544,8.1,10,max_height=20)
+        soil = restoration_plan.get('soil_analysis') or {}
+        if soil.get('dominant'):
+            unit=soil['dominant'];ph=unit.get('ph')
+            description = (f"USDA soil estimate: {unit.get('texture') or 'texture unavailable'}; "
+                           f"{unit.get('drainage') or 'drainage unavailable'}; "
+                           f"pH {ph:.1f}" if ph is not None else
+                           f"USDA soil estimate: {unit.get('texture') or 'texture unavailable'}; "
+                           f"{unit.get('drainage') or 'drainage unavailable'}; pH unavailable")
+            para(c,clipped(description+' (map units; confirm on site)',130),34,rest_top-74,544,7.8,9.8,max_height=22)
+        elif soil.get('status') == 'unavailable':
+            para(c,'USDA soil survey unavailable. Verify soil and planting conditions in the field.',34,rest_top-74,544,7.8,9.8,max_height=22)
     else:
         para(c,'No restoration area analyzed yet. Optionally explore on-site landscaping or another candidate parcel. Restore only where ecologically appropriate.',34,rest_top-12,544,8.9,11.5,max_height=34)
 
@@ -211,7 +222,7 @@ def build_one_page_report(sites: list[dict], results: dict, *, community: str,
     c.drawString(34,58,'IMPORTANT SCIENTIFIC LIMITATIONS')
     para(c,'Grades are provisional educational thresholds for two mapped layers, not measured biodiversity impact, a permit, a verified offset or proof of construction feasibility.',34,53,544,8.3,10.5,max_height=28)
     c.setFillColor(MUTED);c.setFont('Helvetica',7.6)
-    c.drawString(34,12,'Sources: USGS Annual NLCD; USFWS National Wetlands Inventory. Site outlines are schematic.')
+    c.drawString(34,12,'Sources: USGS NLCD; USFWS NWI; USDA NRCS SSURGO (if shown). Site outlines schematic.')
     if demo:
         c.setFillColor(RED);c.setFont('Helvetica-Bold',8)
         c.drawRightString(W-34,12,'SAMPLE DATA - NOT FOR PLANNING')

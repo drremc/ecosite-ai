@@ -20,6 +20,7 @@ from report_pdf import build_one_page_report
 from native_plants import native_plant_shortlist
 from wildlife import wildlife_html
 from community_search import lookup_community, map_widget_key
+from soil import analyze_soil, WMS_URL, SOIL_SOURCE, USDA_HELP
 from restoration import (
     analyze_restoration_area, make_restoration_plan, plan_markdown,
     validate_restoration_area,
@@ -531,6 +532,11 @@ st.markdown(
     @media(max-width:600px) {
       .wildlife-entry img {width:78px;height:75px;}
     }
+    .soil-stat {background:#ffffff !important;border:2px solid #91b5a0;
+      border-radius:12px;padding:11px 12px;min-height:82px;margin:7px 0;}
+    .soil-stat-label {color:#29483b !important;font-size:.85rem;font-weight:800;}
+    .soil-stat-value {color:#102f25 !important;font-size:1.04rem;font-weight:850;
+      overflow-wrap:anywhere;line-height:1.35;margin-top:5px;}
     </style>""",
     unsafe_allow_html=True,
 )
@@ -644,6 +650,8 @@ for key, default in (
     ("restoration_geometry", None),
     ("restoration_plan", None),
     ("restoration_analysis", None),
+    ("soil_analysis", None),
+    ("soil_geometry_key", None),
     ("restoration_source_name", None),
     ("restoration_reuse_id", None),
     ("restoration_enabled", False),
@@ -684,6 +692,56 @@ def state_at_coordinates(lat: float, lon: float):
     return ((response.json().get("address") or {}).get("state") or None)
 
 
+@st.cache_data(ttl=21600, show_spinner=False)
+def soil_lookup_cached(polygon_json: str) -> dict:
+    """Fetch USDA soil properties once per selected footprint for up to six hours."""
+    return analyze_soil(json.loads(polygon_json))
+
+
+def soil_summary_panel(soil: dict) -> None:
+    """Render a readable soil report with explicit missing-data labels."""
+    st.markdown('#### USDA soil survey estimate')
+    if soil.get('status') == 'unavailable':
+        show_notice('warning', 'USDA soil records could not be retrieved for this rectangle. You can still choose soil moisture manually and continue. Try again later.',title='Soil estimate unavailable')
+        return
+    units = soil.get('soil_units') or []
+    st.caption(f"USDA SSURGO mapped unit coverage: {soil.get('coverage_pct',0):.0f}% of the drawn area; not a soil test.")
+    if not units:
+        show_notice('warning','No USDA soil components were returned. Use observed conditions.');return
+    for n,unit in enumerate(units[:5],1):
+        details = (f"{unit['share_pct']:.1f}% of area · {unit['acres']:.2f} acres · "
+                   f"Map unit {unit.get('symbol') or unit['mukey']}")
+        if n == 1:
+            st.markdown(f"**Most prevalent mapped unit: {escape(unit['name'])}**")
+        else:
+            st.markdown(f"**Other mapped unit: {escape(unit['name'])}**")
+        st.caption(details)
+        cols=st.columns(4)
+        readings=[('Texture',unit.get('texture')),('Drainage',unit.get('drainage')),
+                  ('Estimated topsoil pH', f"{unit['ph']:.1f}" if unit.get('ph') is not None else None),
+                  ('Moisture tendency',{'wet':'Moist/wet','average':'Average','dry':'Dry','unknown':'Unknown'}.get(unit.get('moisture'),'Unknown'))]
+        for col,(label,value) in zip(cols,readings):
+            with col:
+                st.markdown(f'<div class="soil-stat"><div class="soil-stat-label">{escape(label)}</div><div class="soil-stat-value">{escape(str(value or "Not reported"))}</div></div>',unsafe_allow_html=True)
+        if unit.get('component'):
+            st.caption(f"Typical component: {unit['component']} ({unit.get('component_pct') or 0:g}% of map unit); texture and pH refer to that component, not measurements at this site.")
+    if len(units)>5:
+        st.caption(f"{len(units)-5} additional soil map units occur in this rectangle. Review the complete USDA soil survey before planting.")
+    for warning in soil.get('warnings',[]):
+        show_notice('warning',warning,title='Soil interpretation limit')
+    st.markdown(f"[USDA Web Soil Survey]({soil['links']['web_soil_survey']}) · [USDA Soil Data Access documentation]({soil['links']['soil_data_access']})")
+
+
+def add_usda_soil_layer(map_object) -> None:
+    """Optional native USDA WMS layer, no proprietary basemap tokens."""
+    folium.raster_layers.WmsTileLayer(
+        url=WMS_URL, name='USDA soil map units (zoom in)',
+        layers='MapunitPoly', fmt='image/png', transparent=True,
+        overlay=True, control=True, show=False, version='1.1.1',
+        attr='USDA NRCS SSURGO / Soil Data Access',
+    ).add_to(map_object)
+
+
 def clear_restoration_plan_only():
     """Preserve drawn restoration geography when light or soil choices change."""
     st.session_state.restoration_plan = None
@@ -692,7 +750,8 @@ def clear_restoration_plan_only():
 def clear_restoration():
     """Discard stale restoration output if a site or target location changes."""
     for name in ("restoration_geometry", "restoration_plan", "restoration_analysis",
-                 "restoration_source_name", "restoration_reuse_id"):
+                 "restoration_source_name", "restoration_reuse_id",
+                 "soil_analysis", "soil_geometry_key"):
         st.session_state[name] = None
 
 
@@ -760,7 +819,7 @@ with st.sidebar:
     st.markdown('**3. Explore restoration (optional):** Investigate habitat improvements.')
     st.divider()
     st.markdown('<p class="sidebar-help">Only two layers are currently analyzed: USGS land cover and USFWS mapped aquatic habitats. The tool does not certify safe building locations.</p>', unsafe_allow_html=True)
-    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 12</p>', unsafe_allow_html=True)
+    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 13</p>', unsafe_allow_html=True)
 
 st.markdown(
     '''<div class="hero">
@@ -852,6 +911,7 @@ with left:
         attr="Esri, Maxar, Earthstar Geographics and the GIS User Community",
         name="Satellite", overlay=False, show=False,
     ).add_to(m)
+    add_usda_soil_layer(m)
     for i, site in enumerate(st.session_state.sites):
         group = folium.FeatureGroup(name=site["name"])
         folium.GeoJson(
@@ -1156,6 +1216,43 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                 else:
                     st.caption('Draw a separate potential planting area outside the building footprint, within 500 m. It could be landscaping on the same parcel or nearby land, but parcel boundaries and ownership are not verified. To plan landscaping inside the current outline, first redraw that outline as the actual construction footprint.')
 
+                # Soil conditions are obtained automatically after a restoration
+                # rectangle is chosen. A valid soil estimate may prefill moisture,
+                # but users retain full control and may override it.
+                current_soil = st.session_state.get('soil_analysis')
+                selected_area = st.session_state.restoration_geometry
+                if selected_area is not None:
+                    new_key = json.dumps(selected_area.get('geometry', selected_area), sort_keys=True)
+                    if st.session_state.soil_geometry_key != new_key:
+                        st.session_state.soil_geometry_key = new_key
+                        st.session_state.soil_analysis = None
+                        st.session_state.restoration_plan = None
+                        with st.spinner('Retrieving mapped soil conditions from USDA…'):
+                            try:
+                                st.session_state.soil_analysis = soil_lookup_cached(new_key)
+                            except Exception:
+                                st.session_state.soil_analysis = {
+                                    'status':'unavailable','warnings':['USDA lookup failed; please enter soil moisture manually.'],
+                                    'soil_units':[], 'coverage_pct':0, 'links':{'web_soil_survey':'https://websoilsurvey.nrcs.usda.gov/',
+                                    'soil_data_access':USDA_HELP},'moisture_estimate':'unknown'}
+                        # Reset stale moisture from earlier sites. If USDA returns
+                        # a clear estimate for a dominant map unit, prefill it.
+                        st.session_state['plant_moisture'] = st.session_state.soil_analysis.get('moisture_estimate','unknown')
+                    current_soil = st.session_state.soil_analysis
+                    st.markdown('### USDA soil conditions for your restoration area')
+                    soil_summary_panel(current_soil)
+                    if current_soil.get('status') in ('unavailable','partial'):
+                        if st.button('↻ Retry USDA soil lookup',key='retry_usda_soils'):
+                            soil_lookup_cached.clear()
+                            st.session_state.soil_geometry_key = None
+                            st.rerun()
+                    if current_soil.get('moisture_estimate') in ('dry','average','wet'):
+                        st.caption('The moisture choice below has been prefilled from USDA mapped drainage. Change it if field observations disagree.')
+                    else:
+                        st.caption('The soil map does not support a clear single moisture category here. Choose based on on-site observations.')
+                else:
+                    show_notice('info', 'Draw a restoration rectangle in Step 4 to load USDA mapped soil texture, drainage, pH and a preliminary moisture estimate. You may still preview plants now.',title='Automatic soil lookup comes after drawing')
+
                 st.markdown('### 3 · Choose native planting conditions')
                 st.markdown('''**See specific plant names now.** Select the light and soil conditions of the possible planting area.
                 If you are unsure, leave **Not checked yet**—the guide below will show Iowa examples grouped by conditions, not a site-specific prescription.''')
@@ -1169,10 +1266,10 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                         format_func=lambda v: light_label[v],key='plant_light',
                         on_change=clear_restoration_plan_only)
                 with scol:
-                    plant_moisture = st.selectbox('Typical soil moisture', list(moisture_label),
+                    plant_moisture = st.selectbox('Soil moisture for planting (editable)', list(moisture_label),
                         format_func=lambda v: moisture_label[v],key='plant_moisture',
                         on_change=clear_restoration_plan_only)
-                st.caption('Sun and moisture are user-observed conditions, not measured by the map. Confirm them on the ground.')
+                st.caption('Sunlight is user-observed. Moisture is prefilled from USDA drainage only when mapping is sufficiently complete; you may override it, and both must be confirmed on the ground.')
                 confirm_iowa = st.checkbox(
                     'I confirm the selected restoration area is in Iowa (helps if the location lookup fails)',
                     value=False, key='plant_iowa_confirmation',
@@ -1211,6 +1308,8 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                     attr='Esri, Maxar, Earthstar Geographics and the GIS User Community',
                     name='Satellite', overlay=False, show=False,
                 ).add_to(restoration_map)
+                add_usda_soil_layer(restoration_map)
+                st.caption('Map layers: street map by default, satellite optional, and optional USDA soil map-unit boundaries. Zoom in and use the layers control to enable soil boundaries.')
                 # Distinct outline colors, labels and explanatory controls improve clarity.
                 folium.GeoJson(development['feature'], name='Proposed construction footprint',
                                style_function=lambda _: {'color':'#a32d3c','weight':4,
@@ -1317,6 +1416,12 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                                     plant_context={'state': plant_state,
                                                    'sunlight':plant_light, 'soil_moisture':plant_moisture},
                                 )
+                                plan['soil_analysis'] = st.session_state.soil_analysis
+                                plan['soil_moisture_used'] = plant_moisture
+                                plan['soil_moisture_source'] = ('USDA prefill (user-editable)' if (
+                                    st.session_state.soil_analysis and
+                                    st.session_state.soil_analysis.get('moisture_estimate') == plant_moisture and
+                                    plant_moisture != 'unknown') else 'User selection or not determined')
                                 st.session_state.restoration_analysis = assessment
                                 st.session_state.restoration_plan = plan
                             st.rerun()
@@ -1350,7 +1455,16 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                             <h4>{escape(action['title'])}</h4><p>{escape(action['rationale'])}</p>
                             <div class="verify"><strong>Check first:</strong> {escape(action['verify'])}</div></article>''')
                     st.markdown(''.join(cards), unsafe_allow_html=True)
-                    st.markdown('### Native plants to investigate')
+                    st.markdown('### Soil-informed native plants to investigate')
+                    soil_used = plan.get('soil_analysis') or {}
+                    if soil_used.get('dominant'):
+                        unit = soil_used['dominant']
+                        st.caption(f"USDA mapped {unit.get('name') or 'soil'} ({unit.get('share_pct',0)}% of area). Drainage: {unit.get('drainage') or 'unknown'}; texture: {unit.get('texture') or 'unknown'}; estimated pH: {unit.get('ph') if unit.get('ph') is not None else 'unavailable'}. Moisture used for planting: {plan.get('soil_moisture_used','unknown')} ({plan.get('soil_moisture_source','user selected')}).")
+                        if unit.get('ph') is not None and not 5.5 <= unit['ph'] <= 8.0:
+                            show_notice('warning','The mapped pH is outside a common range for many garden species. Plant suitability cannot be confirmed using pH alone; check local ecological references and test the soil before choosing seed.',title='Confirm soil chemistry before planting')
+                    elif soil_used.get('status') == 'unavailable':
+                        st.caption('USDA soil data were unavailable. Plant ideas use the manually selected moisture category rather than a soil survey estimate.')
+
                     planting = plan['native_plant_guidance']
                     st.markdown(f'<div class="plant-guidance"><strong>Planting guidance:</strong> {escape(planting["note"])}</div>',unsafe_allow_html=True)
                     if planting['items']:
@@ -1375,7 +1489,7 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                     st.download_button('↓ Download restoration plan (.md)', plan_markdown(plan),
                                        file_name='ecosite_restoration_opportunity_plan.md',
                                        mime='text/markdown', use_container_width=True)
-                    st.caption('Sources: USGS annual land cover, USFWS aquatic map, Society for Ecological Restoration (2026), and IUCN mitigation hierarchy. No ecological equivalence, cost or suitability is certified.')
+                    st.caption('Sources: USGS land cover, USFWS aquatic map, USDA NRCS SSURGO/Soil Data Access, Iowa plant references, SER (2026), and IUCN. Soil estimates and planting suggestions are not field verified or certified offsets.')
     else:
         st.caption('Restoration planning is optional. Open it only after comparing potential construction locations.')
 

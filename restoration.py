@@ -259,6 +259,23 @@ def plan_markdown(plan: dict) -> str:
             f"### {n}. {item['title']} ({item['step']})", item['rationale'],
             f"**What to verify:** {item['verify']}", '',
         ])
+    soil = plan.get('soil_analysis') or {}
+    lines.extend(['## USDA soil-survey estimates (not a soil test)', '',
+                  f"**Soil lookup status:** {soil.get('status', 'Not run')}",
+                  f"**Mapped area coverage:** {soil.get('coverage_pct', 'Not available')}%",
+                  f"**Soil moisture category used for plants:** {plan.get('soil_moisture_used', 'Not selected')}",
+                  f"**Moisture source:** {plan.get('soil_moisture_source', 'Not recorded')}", ''])
+    for unit in soil.get('soil_units', []):
+        lines.extend([f"### Map unit: {unit.get('name','Unnamed')} ({unit.get('share_pct',0)}% of area)",
+                      f"- Soil map symbol: {unit.get('symbol','Unknown')}; component: {unit.get('component') or 'Not reported'}",
+                      f"- Texture: {unit.get('texture') or 'Not reported'}",
+                      f"- Drainage: {unit.get('drainage') or 'Not reported'}",
+                      f"- Estimated top 30 cm pH: {unit.get('ph') if unit.get('ph') is not None else 'Not reported'}",
+                      f"- Hydric rating: {unit.get('hydric') or 'Not reported'}",''])
+    lines.extend([*[f'- {w}' for w in soil.get('warnings', [])],
+                  '- Soil mapping does not describe compaction, imported fill, contamination, seasonal water table or field conditions.',
+                  '- USDA Soil Data Access: https://sdmdataaccess.sc.egov.usda.gov/webservicehelp.aspx',
+                  '- USDA Web Soil Survey: https://websoilsurvey.nrcs.usda.gov/',''])
     planting = plan['native_plant_guidance']
     lines.extend(['## Native plants to investigate (conditional, not an approved mix)', '',
                   f'**State:** {planting["state"]}',
