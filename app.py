@@ -17,6 +17,7 @@ from streamlit_folium import st_folium
 from model import NLCD_YEAR, analyze_site, ensure_polygon
 from experience import make_demo, next_site_name, wizard_step, best_preliminary_option, friendly_error
 from report_pdf import build_one_page_report
+from native_plants import native_plant_shortlist
 from restoration import (
     analyze_restoration_area, make_restoration_plan, plan_markdown,
     validate_restoration_area,
@@ -549,6 +550,31 @@ def show_limits(warnings: list[str]) -> None:
     )
 
 
+def iowa_reference_groups() -> list[dict]:
+    """Show reference examples using the stable plant-shortlist API.
+
+    Earlier EcoSite versions already included `native_plant_shortlist`, but
+    only Version 9 exported `iowa_reference_groups` from native_plants.py.
+    Deriving the preview here prevents a late ImportError when users update
+    app.py before native_plants.py on their Streamlit deployment.
+    """
+    presets = [
+        ('Full sun · dry soils', 'sun', 'dry'),
+        ('Full sun · average moisture', 'sun', 'average'),
+        ('Full sun · moist soils', 'sun', 'wet'),
+        ('Part shade · average moisture', 'shade', 'average'),
+    ]
+    return [
+        {
+            'label': label,
+            'sunlight': light,
+            'soil_moisture': moisture,
+            'items': native_plant_shortlist('Iowa', light, moisture)['items'][:3],
+        }
+        for label, light, moisture in presets
+    ]
+
+
 def render_plant_cards(plants: list[dict], *, limit: int | None = None) -> None:
     """Render legible scientific species names, roles, and common names."""
     if limit is not None:
@@ -997,7 +1023,6 @@ if st.session_state.results and st.session_state.is_demo:
     show_notice('info', 'In a real comparison, the Restoration Planner can examine land near the construction site or another candidate property, and suggest conditional native plants. Leave the fictional example to try it with actual mapped sites.')
     st.markdown('#### Explore real Iowa-native plants (example mode)')
     st.caption('These plants are real Iowa-native reference examples. The example sites and their environmental grades are fictional; no plant is being recommended for a specific example parcel.')
-    from native_plants import iowa_reference_groups
     for group in iowa_reference_groups():
         st.markdown(f'<div class="plant-group-heading">{escape(group["label"])}</div>', unsafe_allow_html=True)
         render_plant_cards(group['items'])
@@ -1094,7 +1119,6 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                 )
                 # A sample reference library is available immediately for Iowa towns,
                 # but this does not assert which species is right for a selected parcel.
-                from native_plants import native_plant_shortlist, iowa_reference_groups
                 community_is_iowa = (st.session_state.state or '').casefold() == 'iowa'
                 if community_is_iowa or confirm_iowa:
                     st.markdown('''<section class="plant-starter"><h3>🌱 Iowa native plant examples</h3>
