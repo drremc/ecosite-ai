@@ -18,6 +18,7 @@ from model import NLCD_YEAR, analyze_site, ensure_polygon
 from experience import make_demo, next_site_name, wizard_step, best_preliminary_option, friendly_error
 from report_pdf import build_one_page_report
 from native_plants import native_plant_shortlist
+from wildlife import wildlife_html
 from restoration import (
     analyze_restoration_area, make_restoration_plan, plan_markdown,
     validate_restoration_area,
@@ -484,6 +485,36 @@ st.markdown(
       border-radius:12px;color:#17382c !important;line-height:1.6;margin:8px 0 14px;}
     @media(max-width:760px){.step-strip{grid-template-columns:1fr;}
       .step-tile{min-height:72px;}}
+    /* V11: native, accessible wildlife images bundled within wildlife.py.
+       Explicit dark-on-light tokens retain contrast in dark-mode viewers. */
+    .wildlife-spotlight {background:#f0f7f1 !important;border:1px solid #9bb8a4;
+      border-radius:12px;padding:13px 12px;margin:15px 0 0; color:#15382b !important;}
+    .wildlife-spotlight :is(h4,p,em,strong,div,a) {
+      color:#15382b !important;-webkit-text-fill-color:#15382b !important;
+      opacity:1 !important;text-shadow:none !important;
+    }
+    .wildlife-spotlight h4 {margin:0 0 3px;font-size:1.06rem;
+      font-weight:850;line-height:1.45;color:#13382b !important;}
+    .wildlife-spotlight .wildlife-subtitle {font-size:.9rem;line-height:1.5;
+      color:#244637 !important;margin:0 0 11px;}
+    .wildlife-entry {display:flex;align-items:flex-start;gap:10px;
+      padding:10px 0;border-top:1px solid #b4ccbb;}
+    .wildlife-entry img {width:90px;height:81px;object-fit:cover;border-radius:9px;
+      border:1px solid #91ae9b;flex-shrink:0;background:#e1ece2;}
+    .wildlife-copy {flex:1;min-width:0;}
+    .wildlife-copy strong {display:block;color:#143b2d !important;
+      font-size:.96rem;font-weight:850;line-height:1.35;}
+    .wildlife-copy em {display:block;color:#285141 !important;
+      font-size:.84rem;font-style:italic;line-height:1.45;margin:1px 0 3px;}
+    .wildlife-copy p {color:#233e31 !important;font-size:.9rem;
+      line-height:1.5;margin:3px 0 0;}
+    .wildlife-spotlight .wildlife-footnote,
+    .wildlife-spotlight .wildlife-none {font-size:.85rem;color:#244637 !important;
+      line-height:1.55;margin:8px 0 0;}
+    .wildlife-spotlight a {text-decoration:underline !important;}
+    @media(max-width:600px) {
+      .wildlife-entry img {width:78px;height:75px;}
+    }
     </style>""",
     unsafe_allow_html=True,
 )
@@ -668,7 +699,7 @@ GRADE_STYLE = {
 }
 
 
-def site_card(site: dict, result: dict) -> str:
+def site_card(site: dict, result: dict, state: str | None = None) -> str:
     g = result["grade"]
     letter = g["grade"]
     ink, pale = GRADE_STYLE[letter]
@@ -683,6 +714,7 @@ def site_card(site: dict, result: dict) -> str:
        <div class="heading">{headline}</div>
        <p class="reason">{reason}</p>
        <div class="measure">{size:.1f} acre footprint · 2 mapped layers only<br>Grade: {escape(letter)} · Not a development approval</div>
+       {wildlife_html(result, state)}
        </article>'''
 
 
@@ -712,7 +744,7 @@ with st.sidebar:
     st.markdown('**3. Explore restoration (optional):** Investigate habitat improvements.')
     st.divider()
     st.markdown('<p class="sidebar-help">Only two layers are currently analyzed: USGS land cover and USFWS mapped aquatic habitats. The tool does not certify safe building locations.</p>', unsafe_allow_html=True)
-    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 9</p>', unsafe_allow_html=True)
+    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 11</p>', unsafe_allow_html=True)
 
 st.markdown(
     '''<div class="hero">
@@ -945,7 +977,7 @@ if st.session_state.results:
         show_notice('warning', 'No clear preliminary winner: '+conclusion['reason'])
     if st.session_state.is_demo:
         show_notice('warning', 'DEMONSTRATION ONLY: the following grades and measurements are synthetic, not live environmental evidence.')
-    st.markdown('<div class="grade-grid">' + ''.join(site_card(s, r) for s, r in completed) + '</div>',unsafe_allow_html=True)
+    st.markdown('<div class="grade-grid">' + ''.join(site_card(s, r, st.session_state.state) for s, r in completed) + '</div>',unsafe_allow_html=True)
 
     report=[]
     for site,result in completed:
