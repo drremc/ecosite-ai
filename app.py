@@ -807,34 +807,6 @@ def unavailable_soil(reason: str = 'Choose moisture manually based on observed c
     }
 
 
-def normalize_restoration_drawing(drawn: object) -> dict:
-    """Normalize Folium's map-drawing response to validated GeoJSON.
-
-    Different streamlit-folium releases can return a GeoJSON Feature,
-    Geometry, or sometimes a FeatureCollection. Reject unexpected payloads
-    as user-actionable errors instead of leaking AttributeError to Streamlit.
-    """
-    if not isinstance(drawn, dict):
-        raise ValueError('The map did not return a rectangle. Draw a new rectangle and select Use drawn restoration area.')
-    if drawn.get('type') == 'FeatureCollection':
-        features = drawn.get('features')
-        if not isinstance(features, list) or not features:
-            raise ValueError('No drawn rectangle was returned. Please draw a rectangle again.')
-        drawn = features[-1]
-        if not isinstance(drawn, dict):
-            raise ValueError('The map returned an unrecognized rectangle. Please draw it again.')
-    geometry = drawn.get('geometry', drawn)
-    if not isinstance(geometry, dict):
-        raise ValueError('The rectangle data are incomplete. Please draw a new rectangle.')
-    polygon = ensure_polygon(drawn)
-    return {'type': 'Feature', 'geometry': mapping(polygon), 'properties': {}}
-
-
-def safe_restoration_drawing_response(response: object) -> object | None:
-    """The map component does not guarantee a dictionary on failed renders."""
-    return response.get('last_active_drawing') if isinstance(response, dict) else None
-
-
 def clear_restoration():
     """Discard stale restoration output if a site or target location changes."""
     for name in ("restoration_geometry", "restoration_plan", "restoration_analysis",
@@ -875,7 +847,6 @@ def site_card(site: dict, result: dict, state: str | None = None) -> str:
 
 with st.sidebar:
     st.markdown('<div class="brand">🌿 EcoSite AI</div><div class="brand-caption">Biodiversity site explorer</div>', unsafe_allow_html=True)
-    st.caption('Version 17 · Restoration map stability update')
     st.markdown('### Find a community')
     with st.form('find_community_form'):
         query = st.text_input('City and state', st.session_state.community,
@@ -1342,19 +1313,7 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                     current_soil = st.session_state.get('soil_analysis')
                     selected_area = st.session_state.restoration_geometry
                     if selected_area is not None:
-                        try:
-                            normalized_area = normalize_restoration_drawing(selected_area)
-                            new_key = json.dumps(normalized_area['geometry'], sort_keys=True)
-                            # Keep the same sanitized, serializable geometry for
-                            # Folium, USDA soil queries and restoration reporting.
-                            selected_area = normalized_area
-                            st.session_state.restoration_geometry = normalized_area
-                        except (ValueError, TypeError, AttributeError) as exc:
-                            logging.warning('EcoSite invalid saved restoration geometry: %s', type(exc).__name__)
-                            clear_restoration()
-                            selected_area = None
-                            show_notice('warning', 'The saved rectangle could not be read. Draw it again and press Use drawn restoration area.', title='Please redraw the restoration area')
-                    if selected_area is not None:
+                        new_key = json.dumps(selected_area.get('geometry', selected_area), sort_keys=True)
                         if st.session_state.soil_geometry_key != new_key or not isinstance(st.session_state.get('soil_analysis'), dict):
                             st.session_state.soil_geometry_key = new_key
                             st.session_state.restoration_plan = None
@@ -1488,16 +1447,11 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                         'rectangle':{'shapeOptions':{'color':'#0b6e48'}},
                     }, edit_options={'edit':False,'remove':False}).add_to(restoration_map)
                     folium.LayerControl(collapsed=True).add_to(restoration_map)
-                    try:
-                        restore_map_response = st_folium(restoration_map, height=390,
-                                                         use_container_width=True,
-                                                         key=f'restoration_map_v17_{mode}_{development_id}_{len(options)}',
-                                                         returned_objects=['last_active_drawing'])
-                    except Exception as exc:
-                        logging.exception('EcoSite restoration map component failed')
-                        restore_map_response = None
-                        show_notice('warning', 'The drawing map is temporarily unavailable. Try reloading this page or choosing an unused candidate property for restoration.', title='Map temporarily unavailable')
-                    restored_drawn = safe_restoration_drawing_response(restore_map_response)
+                    restore_map_response = st_folium(restoration_map, height=390,
+                                                     use_container_width=True,
+                                                     key=f'restoration_map_v9_{mode}_{development_id}_{len(options)}',
+                                                     returned_objects=['last_active_drawing'])
+                    restored_drawn = (restore_map_response or {}).get('last_active_drawing')
                     b1,b2 = st.columns([2,1])
                     with b1:
                         if st.button('✓ Use drawn restoration area', use_container_width=True,
@@ -1506,7 +1460,8 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                                 show_notice('warning', 'Use the rectangle tool in the top-left of the map before clicking this button.')
                             else:
                                 try:
-                                    feature = normalize_restoration_drawing(restored_drawn)
+                                    polygon = ensure_polygon(restored_drawn)
+                                    feature = {'type':'Feature','geometry':mapping(polygon),'properties':{}}
                                     validate_restoration_area(
                                         development['feature'], feature, mode,
                                         alternative['feature'] if alternative else None)
@@ -1518,11 +1473,8 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                                     st.session_state.restoration_plan = None
                                     st.session_state.restoration_analysis = None
                                     st.rerun()
-                                except (ValueError, TypeError, AttributeError) as exc:
-                                    logging.exception('EcoSite rejected a restoration map drawing')
-                                    show_notice('warning', 'The selected drawing could not be interpreted as a valid restoration rectangle. Please clear it, draw a new rectangle, and select Use drawn restoration area.', title='Please redraw the restoration area')
-                                    with st.expander('Error type for support'):
-                                        st.code(type(exc).__name__)
+                                except ValueError as exc:
+                                    show_helpful_error('restore', exc)
                     with b2:
                         if st.button('Clear restoration area', use_container_width=True,
                                      key='clear_restoration_area'):
@@ -1611,7 +1563,7 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                         st.markdown(''.join(cards), unsafe_allow_html=True)
                         st.markdown('### Soil-informed native plants to investigate')
                         soil_used = plan.get('soil_analysis') or {}
-                        if isinstance(soil_used.get('dominant'), dict):
+                        if soil_used.get('dominant'):
                             unit = soil_used['dominant']
                             st.caption(f"USDA mapped {unit.get('name') or 'soil'} ({unit.get('share_pct',0)}% of area). Drainage: {unit.get('drainage') or 'unknown'}; texture: {unit.get('texture') or 'unknown'}; estimated pH: {unit.get('ph') if unit.get('ph') is not None else 'unavailable'}. Moisture used for planting: {plan.get('soil_moisture_used','unknown')} ({plan.get('soil_moisture_source','user selected')}).")
                             ph_value = _usable_number(unit.get('ph'))
@@ -1620,18 +1572,12 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                         elif soil_used.get('status') == 'unavailable':
                             st.caption('USDA soil data were unavailable. Plant ideas use the manually selected moisture category rather than a soil survey estimate.')
 
-                        planting = plan.get('native_plant_guidance')
-                        if not isinstance(planting, dict):
-                            planting = {'note': 'Native-plant suggestions could not be loaded. Reanalyze the restoration area after checking sunlight and moisture.',
-                                        'items': [], 'state': 'Not confirmed', 'sources': []}
-                        planting.setdefault('note', 'Confirm site conditions before selecting plants.')
-                        planting['items'] = planting.get('items') if isinstance(planting.get('items'), list) else []
-                        planting['sources'] = planting.get('sources') if isinstance(planting.get('sources'), list) else []
+                        planting = plan['native_plant_guidance']
                         st.markdown(f'<div class="plant-guidance"><strong>Planting guidance:</strong> {escape(planting["note"])}</div>',unsafe_allow_html=True)
                         if planting['items']:
                             st.markdown('<div class="plant-header">Iowa native-plant shortlist · verify locally before buying seed or planting</div>',unsafe_allow_html=True)
                             render_plant_cards(planting['items'])
-                        if not planting['items'] and str(planting.get('state') or '').casefold() == 'iowa':
+                        if not planting['items'] and planting['state'].casefold() == 'iowa':
                             show_notice('info', 'To add specific Iowa species to this restoration plan and printable report, choose both sunlight and soil moisture in Step 3, then select Analyze restoration opportunities again.',
                                         title='Specific plant list not yet selected')
                         elif not planting['items']:
@@ -1660,8 +1606,7 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
                 'warning',
                 'The restoration step could not finish, but your selected construction sites remain saved. '
                 'Try reloading the page or use the manual soil-moisture option. '
-                f'If this continues, open Streamlit Manage app → Logs and search for reference {error_id}. '
-                'Share the traceback without private information so we can identify the exact failure.',
+                f'If this continues, send the support reference {error_id} and the error type below.',
                 title='Restoration step needs attention',
             )
             with st.expander('Technical reference for support (no personal data)'):
