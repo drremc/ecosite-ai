@@ -63,8 +63,11 @@ def requests_json(url: str, data: dict) -> dict:
 def ensure_polygon(feature: dict):
     try:
         geom = shape(feature["geometry"] if feature.get("type") == "Feature" else feature)
-    except (KeyError, ValueError, TypeError) as exc:
-        raise ValueError(f"Invalid geometry: {exc}") from exc
+    except (KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
+        # Shapely may raise AttributeError (rather than ValueError) for
+        # incomplete GeoJSON, e.g. shape({}) tries None.lower(). Treat all
+        # malformed drawings as a recoverable validation error.
+        raise ValueError("The map returned incomplete or invalid rectangle data. Please draw a new rectangle.") from exc
     if not isinstance(geom, (Polygon, MultiPolygon)):
         raise ValueError("Please draw a polygon or rectangle (not a point or line).")
     if not geom.is_valid:

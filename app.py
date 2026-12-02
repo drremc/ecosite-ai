@@ -6,6 +6,8 @@ from html import escape
 import io
 import json
 import uuid
+import logging
+import math
 
 import folium
 import requests
@@ -27,7 +29,7 @@ from restoration import (
 )
 
 st.set_page_config(
-    page_title="EcoSite AI | Biodiversity site comparison",
+    page_title="EcoSite AI | Biodiversity-Friendly Data Center Planning",
     page_icon="🌿",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -652,6 +654,8 @@ for key, default in (
     ("restoration_analysis", None),
     ("soil_analysis", None),
     ("soil_geometry_key", None),
+    ("soil_manual_override", False),
+    ("soil_manual_requested", False),
     ("restoration_source_name", None),
     ("restoration_reuse_id", None),
     ("restoration_enabled", False),
@@ -698,38 +702,71 @@ def soil_lookup_cached(polygon_json: str) -> dict:
     return analyze_soil(json.loads(polygon_json))
 
 
-def soil_summary_panel(soil: dict) -> None:
-    """Render a readable soil report with explicit missing-data labels."""
+def _usable_number(value: object, default: float | None = None) -> float | None:
+    """Convert optional USDA values safely, including numeric strings and nulls."""
+    try:
+        val = float(value)
+        return val if math.isfinite(val) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def soil_summary_panel(soil: dict | None) -> None:
+    """Display USDA soil summaries without crashing on incomplete/mixed records.
+
+    External services can omit fields or return numeric strings. A partial
+    survey is a reason to request verification, not a reason to crash the app.
+    """
     st.markdown('#### USDA soil survey estimate')
-    if soil.get('status') == 'unavailable':
-        show_notice('warning', 'USDA soil records could not be retrieved for this rectangle. You can still choose soil moisture manually and continue. Try again later.',title='Soil estimate unavailable')
+    if not isinstance(soil, dict):
+        show_notice('warning', 'Soil results could not be displayed. Choose soil moisture manually and continue.',
+                    title='Soil estimate unavailable')
         return
-    units = soil.get('soil_units') or []
-    st.caption(f"USDA SSURGO mapped unit coverage: {soil.get('coverage_pct',0):.0f}% of the drawn area; not a soil test.")
+    if soil.get('status') == 'unavailable':
+        show_notice('warning', 'USDA soil records could not be retrieved for this rectangle. You can still choose soil moisture manually and continue. Try again later.', title='Soil estimate unavailable')
+        return
+    units = [u for u in (soil.get('soil_units') or []) if isinstance(u, dict)]
+    coverage = _usable_number(soil.get('coverage_pct'), 0.0)
+    st.caption(f"USDA SSURGO mapped unit coverage: {coverage:.0f}% of the drawn area; not a soil test.")
     if not units:
-        show_notice('warning','No USDA soil components were returned. Use observed conditions.');return
-    for n,unit in enumerate(units[:5],1):
-        details = (f"{unit['share_pct']:.1f}% of area · {unit['acres']:.2f} acres · "
-                   f"Map unit {unit.get('symbol') or unit['mukey']}")
-        if n == 1:
-            st.markdown(f"**Most prevalent mapped unit: {escape(unit['name'])}**")
-        else:
-            st.markdown(f"**Other mapped unit: {escape(unit['name'])}**")
+        show_notice('warning', 'No complete soil-unit details were returned. Please use observed conditions.',
+                    title='Soil details missing')
+        return
+    for n, unit in enumerate(units[:5], 1):
+        portion = _usable_number(unit.get('share_pct'))
+        acres = _usable_number(unit.get('acres'))
+        percent_str = f'{portion:.1f}%' if portion is not None else 'Unknown %'
+        acreage_str = f'{acres:.2f} acres' if acres is not None else 'Unknown acres'
+        details = f"{percent_str} of area · {acreage_str} · Map unit {unit.get('symbol') or unit.get('mukey') or 'unknown'}"
+        label = 'Most prevalent mapped unit' if n == 1 else 'Other mapped unit'
+        st.markdown(f"**{label}: {escape(str(unit.get('name') or 'Unnamed soil'))}**")
         st.caption(details)
-        cols=st.columns(4)
-        readings=[('Texture',unit.get('texture')),('Drainage',unit.get('drainage')),
-                  ('Estimated topsoil pH', f"{unit['ph']:.1f}" if unit.get('ph') is not None else None),
-                  ('Moisture tendency',{'wet':'Moist/wet','average':'Average','dry':'Dry','unknown':'Unknown'}.get(unit.get('moisture'),'Unknown'))]
-        for col,(label,value) in zip(cols,readings):
+        ph = _usable_number(unit.get('ph'))
+        readings = [
+            ('Texture', unit.get('texture')),
+            ('Drainage', unit.get('drainage')),
+            ('Estimated topsoil pH', f'{ph:.1f}' if ph is not None else None),
+            ('Moisture tendency', {'wet': 'Moist/wet', 'average': 'Average',
+                                  'dry': 'Dry', 'unknown': 'Unknown'}.get(unit.get('moisture'), 'Unknown')),
+        ]
+        for col, (field, value) in zip(st.columns(4), readings):
             with col:
-                st.markdown(f'<div class="soil-stat"><div class="soil-stat-label">{escape(label)}</div><div class="soil-stat-value">{escape(str(value or "Not reported"))}</div></div>',unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="soil-stat"><div class="soil-stat-label">{escape(field)}</div>'
+                    f'<div class="soil-stat-value">{escape(str(value or "Not reported"))}</div></div>',
+                    unsafe_allow_html=True,
+                )
         if unit.get('component'):
-            st.caption(f"Typical component: {unit['component']} ({unit.get('component_pct') or 0:g}% of map unit); texture and pH refer to that component, not measurements at this site.")
-    if len(units)>5:
-        st.caption(f"{len(units)-5} additional soil map units occur in this rectangle. Review the complete USDA soil survey before planting.")
-    for warning in soil.get('warnings',[]):
-        show_notice('warning',warning,title='Soil interpretation limit')
-    st.markdown(f"[USDA Web Soil Survey]({soil['links']['web_soil_survey']}) · [USDA Soil Data Access documentation]({soil['links']['soil_data_access']})")
+            component_pct = _usable_number(unit.get('component_pct'))
+            pct_label = f'{component_pct:g}%' if component_pct is not None else 'unknown share'
+            st.caption(f"Typical component: {unit['component']} ({pct_label} of map unit); texture and pH refer to that component, not measurements at this site.")
+    if len(units) > 5:
+        st.caption(f'{len(units) - 5} additional soil map units occur in this rectangle. Review the complete USDA soil survey before planting.')
+    for warning in soil.get('warnings') or []:
+        show_notice('warning', str(warning), title='Soil interpretation limit')
+    links = soil.get('links') if isinstance(soil.get('links'), dict) else {}
+    st.markdown(f"[USDA Web Soil Survey]({links.get('web_soil_survey') or 'https://websoilsurvey.nrcs.usda.gov/'}) · "
+                f"[USDA Soil Data Access documentation]({links.get('soil_data_access') or USDA_HELP})")
 
 
 def add_usda_soil_layer(map_object) -> None:
@@ -745,6 +782,57 @@ def add_usda_soil_layer(map_object) -> None:
 def clear_restoration_plan_only():
     """Preserve drawn restoration geography when light or soil choices change."""
     st.session_state.restoration_plan = None
+
+
+def reset_soil_preference():
+    """Refresh soil data when automatic/manual selection changes.
+
+    Called by a widget callback *before* the next render; avoids modifying the
+    checkbox state after Streamlit has created that widget in the same run.
+    """
+    st.session_state.soil_geometry_key = None
+    st.session_state.soil_analysis = None
+    st.session_state.restoration_plan = None
+
+
+def unavailable_soil(reason: str = 'Choose moisture manually based on observed conditions.') -> dict:
+    """Consistent, explicitly unknown USDA record for offline/manual operation."""
+    return {
+        'status': 'unavailable', 'soil_units': [], 'dominant': None,
+        'coverage_pct': 0.0, 'moisture_estimate': 'unknown',
+        'warnings': [reason], 'links': {
+            'web_soil_survey': 'https://websoilsurvey.nrcs.usda.gov/',
+            'soil_data_access': USDA_HELP,
+        },
+    }
+
+
+def normalize_restoration_drawing(drawn: object) -> dict:
+    """Normalize Folium's map-drawing response to validated GeoJSON.
+
+    Different streamlit-folium releases can return a GeoJSON Feature,
+    Geometry, or sometimes a FeatureCollection. Reject unexpected payloads
+    as user-actionable errors instead of leaking AttributeError to Streamlit.
+    """
+    if not isinstance(drawn, dict):
+        raise ValueError('The map did not return a rectangle. Draw a new rectangle and select Use drawn restoration area.')
+    if drawn.get('type') == 'FeatureCollection':
+        features = drawn.get('features')
+        if not isinstance(features, list) or not features:
+            raise ValueError('No drawn rectangle was returned. Please draw a rectangle again.')
+        drawn = features[-1]
+        if not isinstance(drawn, dict):
+            raise ValueError('The map returned an unrecognized rectangle. Please draw it again.')
+    geometry = drawn.get('geometry', drawn)
+    if not isinstance(geometry, dict):
+        raise ValueError('The rectangle data are incomplete. Please draw a new rectangle.')
+    polygon = ensure_polygon(drawn)
+    return {'type': 'Feature', 'geometry': mapping(polygon), 'properties': {}}
+
+
+def safe_restoration_drawing_response(response: object) -> object | None:
+    """The map component does not guarantee a dictionary on failed renders."""
+    return response.get('last_active_drawing') if isinstance(response, dict) else None
 
 
 def clear_restoration():
@@ -787,6 +875,7 @@ def site_card(site: dict, result: dict, state: str | None = None) -> str:
 
 with st.sidebar:
     st.markdown('<div class="brand">🌿 EcoSite AI</div><div class="brand-caption">Biodiversity site explorer</div>', unsafe_allow_html=True)
+    st.caption('Version 17 · Restoration map stability update')
     st.markdown('### Find a community')
     with st.form('find_community_form'):
         query = st.text_input('City and state', st.session_state.community,
@@ -819,7 +908,7 @@ with st.sidebar:
     st.markdown('**3. Explore restoration (optional):** Investigate habitat improvements.')
     st.divider()
     st.markdown('<p class="sidebar-help">Only two layers are currently analyzed: USGS land cover and USFWS mapped aquatic habitats. The tool does not certify safe building locations.</p>', unsafe_allow_html=True)
-    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 13</p>', unsafe_allow_html=True)
+    st.markdown('<p class="sidebar-version">FIRST LEGO LEAGUE · RESEARCH PROTOTYPE · VERSION 16</p>', unsafe_allow_html=True)
 
 st.markdown(
     '''<div class="hero">
@@ -831,6 +920,16 @@ st.markdown(
       <div class="chips"><span class="chip">✓ Compare 2–5 sites</span><span class="chip">✓ A–F preliminary grades</span><span class="chip">✓ Optional restoration planner</span></div>
     </div>''',
     unsafe_allow_html=True,
+)
+
+# Accessible, regular Streamlit text keeps the app's purpose easy to read and
+# discover. Avoid injecting an HTML <meta> tag into the page body: search
+# engines may ignore it, and Streamlit has no native meta-description setting.
+st.markdown(
+    "EcoSite AI helps communities compare potential data-center locations using "
+    "public land-cover and wetland maps, understand possible effects on wildlife "
+    "habitat, and explore native-plant restoration opportunities. Results are "
+    "preliminary environmental screenings—not construction approvals."
 )
 
 num_done = sum(1 for s in st.session_state.sites if s["id"] in st.session_state.results)
@@ -1157,339 +1256,425 @@ if st.session_state.results and len(st.session_state.sites) >= 2 and not st.sess
         st.session_state.restoration_enabled = not st.session_state.restoration_enabled
         st.rerun()
     if st.session_state.restoration_enabled:
-        with st.container(border=True):
-            sites_by_id = {site['id']: site for site in st.session_state.sites}
-            options = [site['id'] for site in st.session_state.sites
-                       if site['id'] in st.session_state.results]
-            if st.session_state.get('restoration_build_site') not in options:
-                st.session_state['restoration_build_site'] = options[0]
-            st.markdown('### 1 · Choose the data-center development site')
-            development_id = st.selectbox(
-                'Which compared location would be developed?', options,
-                format_func=lambda sid: sites_by_id[sid]['name'],
-                key='restoration_build_site', on_change=clear_restoration,
-            )
-            development = sites_by_id[development_id]
-            build_grade = st.session_state.results[development_id]['grade']['grade']
-            st.caption(f'This development site retains its original grade ({build_grade}). Restoration ideas cannot change that construction grade.')
-
-            st.markdown('### 2 · Choose where to explore restoration')
-            modes = {
-                'nearby': 'Restore land near my building',
-                'alternate': 'Restore land at another candidate site',
-            }
-            if st.session_state.get('restoration_mode') not in (None,*modes):
-                st.session_state['restoration_mode'] = None
-            st.markdown('**Choose one restoration approach to see the relevant controls.**')
-            mode = st.radio('Where would you like to explore restoration?', list(modes),
-                            format_func=lambda k: modes[k],
-                            key='restoration_mode', on_change=clear_restoration,
-                            index=None, horizontal=True)
-            if mode is None:
-                show_notice('info', "Choose one of the two options above to continue. Planting and map details will appear after you choose.")
-            else:
-                alternative = None
-                if mode == 'alternate':
-                    alternate_ids = [sid for sid in options if sid != development_id]
-                    if st.session_state.get('restoration_alternate') not in alternate_ids:
-                        st.session_state['restoration_alternate'] = alternate_ids[0]
-                    alt_id = st.selectbox(
-                        'Unused candidate property', alternate_ids,
-                        format_func=lambda sid: sites_by_id[sid]['name'],
-                        key='restoration_alternate', on_change=clear_restoration,
-                    )
-                    alternative = sites_by_id[alt_id]
-                    st.caption('Choose the whole unused candidate for a preliminary review, or draw a smaller part of it. Ownership and availability are not confirmed.')
-                    if st.button('Use the whole unused candidate area',
-                                 use_container_width=True, key='restoration_entire_candidate'):
-                        try:
-                            validate_restoration_area(development['feature'], alternative['feature'],
-                                                      'alternate', alternative['feature'])
-                            st.session_state.restoration_geometry = alternative['feature']
-                            st.session_state.restoration_source_name = alternative['name']
-                            st.session_state.restoration_reuse_id = alt_id
-                            st.session_state.restoration_analysis = None
-                            st.session_state.restoration_plan = None
-                            st.rerun()
-                        except ValueError as exc:
-                            show_helpful_error('restore', exc)
-                else:
-                    st.caption('Draw a separate potential planting area outside the building footprint, within 500 m. It could be landscaping on the same parcel or nearby land, but parcel boundaries and ownership are not verified. To plan landscaping inside the current outline, first redraw that outline as the actual construction footprint.')
-
-                # Soil conditions are obtained automatically after a restoration
-                # rectangle is chosen. A valid soil estimate may prefill moisture,
-                # but users retain full control and may override it.
-                current_soil = st.session_state.get('soil_analysis')
-                selected_area = st.session_state.restoration_geometry
-                if selected_area is not None:
-                    new_key = json.dumps(selected_area.get('geometry', selected_area), sort_keys=True)
-                    if st.session_state.soil_geometry_key != new_key:
-                        st.session_state.soil_geometry_key = new_key
-                        st.session_state.soil_analysis = None
-                        st.session_state.restoration_plan = None
-                        with st.spinner('Retrieving mapped soil conditions from USDA…'):
-                            try:
-                                st.session_state.soil_analysis = soil_lookup_cached(new_key)
-                            except Exception:
-                                st.session_state.soil_analysis = {
-                                    'status':'unavailable','warnings':['USDA lookup failed; please enter soil moisture manually.'],
-                                    'soil_units':[], 'coverage_pct':0, 'links':{'web_soil_survey':'https://websoilsurvey.nrcs.usda.gov/',
-                                    'soil_data_access':USDA_HELP},'moisture_estimate':'unknown'}
-                        # Reset stale moisture from earlier sites. If USDA returns
-                        # a clear estimate for a dominant map unit, prefill it.
-                        st.session_state['plant_moisture'] = st.session_state.soil_analysis.get('moisture_estimate','unknown')
-                    current_soil = st.session_state.soil_analysis
-                    st.markdown('### USDA soil conditions for your restoration area')
-                    soil_summary_panel(current_soil)
-                    if current_soil.get('status') in ('unavailable','partial'):
-                        if st.button('↻ Retry USDA soil lookup',key='retry_usda_soils'):
-                            soil_lookup_cached.clear()
-                            st.session_state.soil_geometry_key = None
-                            st.rerun()
-                    if current_soil.get('moisture_estimate') in ('dry','average','wet'):
-                        st.caption('The moisture choice below has been prefilled from USDA mapped drainage. Change it if field observations disagree.')
-                    else:
-                        st.caption('The soil map does not support a clear single moisture category here. Choose based on on-site observations.')
-                else:
-                    show_notice('info', 'Draw a restoration rectangle in Step 4 to load USDA mapped soil texture, drainage, pH and a preliminary moisture estimate. You may still preview plants now.',title='Automatic soil lookup comes after drawing')
-
-                st.markdown('### 3 · Choose native planting conditions')
-                st.markdown('''**See specific plant names now.** Select the light and soil conditions of the possible planting area.
-                If you are unsure, leave **Not checked yet**—the guide below will show Iowa examples grouped by conditions, not a site-specific prescription.''')
-                light_label = {'unknown':'Not checked yet', 'sun':'Mostly full sun',
-                               'shade':'Part shade or shade'}
-                moisture_label = {'unknown':'Not checked yet', 'dry':'Dry or well drained',
-                                  'average':'Average / moderately moist', 'wet':'Moist to wet'}
-                lcol, scol = st.columns(2)
-                with lcol:
-                    plant_light = st.selectbox('Sun exposure', list(light_label),
-                        format_func=lambda v: light_label[v],key='plant_light',
-                        on_change=clear_restoration_plan_only)
-                with scol:
-                    plant_moisture = st.selectbox('Soil moisture for planting (editable)', list(moisture_label),
-                        format_func=lambda v: moisture_label[v],key='plant_moisture',
-                        on_change=clear_restoration_plan_only)
-                st.caption('Sunlight is user-observed. Moisture is prefilled from USDA drainage only when mapping is sufficiently complete; you may override it, and both must be confirmed on the ground.')
-                confirm_iowa = st.checkbox(
-                    'I confirm the selected restoration area is in Iowa (helps if the location lookup fails)',
-                    value=False, key='plant_iowa_confirmation',
-                    on_change=clear_restoration_plan_only,
-                    help='An explicit confirmation can be used if reverse geocoding is unavailable. Confirmed locations in other states never get Iowa plant recommendations.',
+        try:
+            with st.container(border=True):
+                sites_by_id = {site['id']: site for site in st.session_state.sites}
+                options = [site['id'] for site in st.session_state.sites
+                           if site['id'] in st.session_state.results]
+                if st.session_state.get('restoration_build_site') not in options:
+                    st.session_state['restoration_build_site'] = options[0]
+                st.markdown('### 1 · Choose the data-center development site')
+                development_id = st.selectbox(
+                    'Which compared location would be developed?', options,
+                    format_func=lambda sid: sites_by_id[sid]['name'],
+                    key='restoration_build_site', on_change=clear_restoration,
                 )
-                # A sample reference library is available immediately for Iowa towns,
-                # but this does not assert which species is right for a selected parcel.
-                community_is_iowa = (st.session_state.state or '').casefold() == 'iowa'
-                if community_is_iowa or confirm_iowa:
-                    st.markdown('''<section class="plant-starter"><h3>🌱 Iowa native plant examples</h3>
-                    <p>Browse real Iowa-native species now. Use the site conditions above to narrow the list.
-                    These are research examples—not a verified planting mix for a particular property.</p></section>''', unsafe_allow_html=True)
-                    if plant_light != 'unknown' and plant_moisture != 'unknown':
-                        matched = native_plant_shortlist('Iowa', plant_light, plant_moisture)
-                        st.markdown('<div class="plant-header">Plant candidates for the conditions you entered</div>', unsafe_allow_html=True)
-                        render_plant_cards(matched['items'])
-                    else:
-                        for group in iowa_reference_groups():
-                            st.markdown(f'<div class="plant-group-heading">{escape(group["label"])}</div>',
-                                        unsafe_allow_html=True)
-                            render_plant_cards(group['items'])
-                    st.markdown('**Plant references:** [Iowa DNR](https://www.iowadnr.gov/news-release/2025-05-07/adding-iowa-native-plants-landscaping-benefits-native-bees-and-butterflies) · [Iowa State University Extension — dry soils](https://yardandgarden.extension.iastate.edu/faq/what-native-perennials-grow-well-dry-soils) · [moist soils](https://yardandgarden.extension.iastate.edu/how-to/native-perennials-moist-wet-soils)')
-                    st.caption('For a final restoration report, select actual site conditions and analyze a restoration rectangle. A local ecologist should verify native range, soils, seed provenance, utilities, and any wetland restrictions.')
-                else:
-                    show_notice('info', 'Detailed species examples are currently curated for Iowa. For other states, consult a local natural heritage program or Extension office; Iowa plants are not automatically appropriate elsewhere.',
-                                title='Regional native-plant coverage')
+                development = sites_by_id[development_id]
+                build_grade = st.session_state.results[development_id]['grade']['grade']
+                st.caption(f'This development site retains its original grade ({build_grade}). Restoration ideas cannot change that construction grade.')
 
-                st.markdown('### 4 · Outline land to restore')
-                center_geom = ensure_polygon(development['feature'])
-                restoration_map = folium.Map(location=[center_geom.centroid.y, center_geom.centroid.x],
-                                             zoom_start=14, tiles=None, control_scale=True)
-                folium.TileLayer('OpenStreetMap', name='Street map', overlay=False, show=True).add_to(restoration_map)
-                folium.TileLayer(
-                    tiles='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                    attr='Esri, Maxar, Earthstar Geographics and the GIS User Community',
-                    name='Satellite', overlay=False, show=False,
-                ).add_to(restoration_map)
-                add_usda_soil_layer(restoration_map)
-                st.caption('Map layers: street map by default, satellite optional, and optional USDA soil map-unit boundaries. Zoom in and use the layers control to enable soil boundaries.')
-                # Distinct outline colors, labels and explanatory controls improve clarity.
-                folium.GeoJson(development['feature'], name='Proposed construction footprint',
-                               style_function=lambda _: {'color':'#a32d3c','weight':4,
-                                                         'fillColor':'#d95161','fillOpacity':.22},
-                               tooltip=f"Building footprint: {development['name']}").add_to(restoration_map)
-                bounds = list(center_geom.bounds)
-                if alternative:
-                    alt_geom = ensure_polygon(alternative['feature'])
-                    folium.GeoJson(alternative['feature'], name='Other candidate for restoration',
-                                   style_function=lambda _: {'color':'#2265a0','weight':4,
-                                                             'fillColor':'#3383c4','fillOpacity':.16},
-                                   tooltip=f"Potential restoration site: {alternative['name']}").add_to(restoration_map)
-                    ab = alt_geom.bounds
-                    bounds = [min(bounds[0], ab[0]), min(bounds[1], ab[1]),
-                              max(bounds[2], ab[2]), max(bounds[3], ab[3])]
-                if st.session_state.restoration_geometry:
-                    restore_geom = ensure_polygon(st.session_state.restoration_geometry)
-                    folium.GeoJson(st.session_state.restoration_geometry, name='Selected restoration area',
-                                   style_function=lambda _: {'color':'#0b6e48','weight':4,
-                                                             'fillColor':'#24a46c','fillOpacity':.35},
-                                   tooltip='Restoration area for preliminary review').add_to(restoration_map)
-                    rb = restore_geom.bounds
-                    bounds = [min(bounds[0], rb[0]), min(bounds[1], rb[1]),
-                              max(bounds[2], rb[2]), max(bounds[3], rb[3])]
-                restoration_map.fit_bounds([[bounds[1],bounds[0]],[bounds[3],bounds[2]]], padding=(40,40))
-                Draw(export=False, draw_options={
-                    'polyline':False,'marker':False,'circle':False,'circlemarker':False,
-                    'polygon':False,
-                    'rectangle':{'shapeOptions':{'color':'#0b6e48'}},
-                }, edit_options={'edit':False,'remove':False}).add_to(restoration_map)
-                folium.LayerControl(collapsed=True).add_to(restoration_map)
-                restore_map_response = st_folium(restoration_map, height=390,
-                                                 use_container_width=True,
-                                                 key=f'restoration_map_v9_{mode}_{development_id}_{len(options)}',
-                                                 returned_objects=['last_active_drawing'])
-                restored_drawn = (restore_map_response or {}).get('last_active_drawing')
-                b1,b2 = st.columns([2,1])
-                with b1:
-                    if st.button('✓ Use drawn restoration area', use_container_width=True,
-                                 key='confirm_restoration_rectangle'):
-                        if not restored_drawn:
-                            show_notice('warning', 'Use the rectangle tool in the top-left of the map before clicking this button.')
-                        else:
+                st.markdown('### 2 · Choose where to explore restoration')
+                modes = {
+                    'nearby': 'Restore land near my building',
+                    'alternate': 'Restore land at another candidate site',
+                }
+                if st.session_state.get('restoration_mode') not in (None,*modes):
+                    st.session_state['restoration_mode'] = None
+                st.markdown('**Choose one restoration approach to see the relevant controls.**')
+                mode = st.radio('Where would you like to explore restoration?', list(modes),
+                                format_func=lambda k: modes[k],
+                                key='restoration_mode', on_change=clear_restoration,
+                                index=None, horizontal=True)
+                if mode is None:
+                    show_notice('info', "Choose one of the two options above to continue. Planting and map details will appear after you choose.")
+                else:
+                    alternative = None
+                    if mode == 'alternate':
+                        alternate_ids = [sid for sid in options if sid != development_id]
+                        if st.session_state.get('restoration_alternate') not in alternate_ids:
+                            st.session_state['restoration_alternate'] = alternate_ids[0]
+                        alt_id = st.selectbox(
+                            'Unused candidate property', alternate_ids,
+                            format_func=lambda sid: sites_by_id[sid]['name'],
+                            key='restoration_alternate', on_change=clear_restoration,
+                        )
+                        alternative = sites_by_id[alt_id]
+                        st.caption('Choose the whole unused candidate for a preliminary review, or draw a smaller part of it. Ownership and availability are not confirmed.')
+                        if st.button('Use the whole unused candidate area',
+                                     use_container_width=True, key='restoration_entire_candidate'):
                             try:
-                                polygon = ensure_polygon(restored_drawn)
-                                feature = {'type':'Feature','geometry':mapping(polygon),'properties':{}}
-                                validate_restoration_area(
-                                    development['feature'], feature, mode,
-                                    alternative['feature'] if alternative else None)
-                                st.session_state.restoration_geometry = feature
-                                st.session_state.restoration_source_name = (
-                                    f"Part of {alternative['name']}" if alternative else
-                                    f"Nearby land by {development['name']}")
-                                st.session_state.restoration_reuse_id = None
-                                st.session_state.restoration_plan = None
+                                validate_restoration_area(development['feature'], alternative['feature'],
+                                                          'alternate', alternative['feature'])
+                                st.session_state.restoration_geometry = alternative['feature']
+                                st.session_state.restoration_source_name = alternative['name']
+                                st.session_state.restoration_reuse_id = alt_id
                                 st.session_state.restoration_analysis = None
+                                st.session_state.restoration_plan = None
                                 st.rerun()
                             except ValueError as exc:
                                 show_helpful_error('restore', exc)
-                with b2:
-                    if st.button('Clear restoration area', use_container_width=True,
-                                 key='clear_restoration_area'):
-                        clear_restoration()
-                        st.rerun()
-                st.caption('Red = proposed building footprint · Blue = alternate compared site · Green = restoration area. New plantings must be planned outside the building footprint; the map does not verify property ownership.')
+                    else:
+                        st.caption('Draw a separate potential planting area outside the building footprint, within 500 m. It could be landscaping on the same parcel or nearby land, but parcel boundaries and ownership are not verified. To plan landscaping inside the current outline, first redraw that outline as the actual construction footprint.')
 
-                area_feature = st.session_state.restoration_geometry
-                if area_feature:
+                    # Manual mode is a first-class option, not a button that only
+                    # becomes accessible after an exception. This lets users continue
+                    # when the remote USDA service is offline or blocked.
+                    if st.session_state.get('soil_manual_requested'):
+                        # This is the first render pass after a recovery click.
+                        # Assign widget keys here, *before* creating their inputs.
+                        st.session_state['soil_manual_override'] = True
+                        st.session_state['plant_moisture'] = 'unknown'
+                        st.session_state['soil_manual_requested'] = False
+                    manual_soil = st.checkbox(
+                        'Use my own soil observations instead of the USDA estimate',
+                        key='soil_manual_override',
+                        on_change=reset_soil_preference,
+                        help='Useful if the USDA service fails or the soil was disturbed by construction. '
+                             'Native plants will still be grouped by sunlight and your moisture choice.',
+                    )
+                    if manual_soil:
+                        show_notice('info', 'USDA lookup is skipped. Choose sunlight and soil moisture below based on field observations. '
+                                    'This does not change the original building-site grade.',
+                                    title='Manual soil conditions selected')
+
+                    # Soil conditions are obtained automatically after a restoration
+                    # rectangle is chosen, unless manual mode is selected.
+                    current_soil = st.session_state.get('soil_analysis')
+                    selected_area = st.session_state.restoration_geometry
+                    if selected_area is not None:
+                        try:
+                            normalized_area = normalize_restoration_drawing(selected_area)
+                            new_key = json.dumps(normalized_area['geometry'], sort_keys=True)
+                            # Keep the same sanitized, serializable geometry for
+                            # Folium, USDA soil queries and restoration reporting.
+                            selected_area = normalized_area
+                            st.session_state.restoration_geometry = normalized_area
+                        except (ValueError, TypeError, AttributeError) as exc:
+                            logging.warning('EcoSite invalid saved restoration geometry: %s', type(exc).__name__)
+                            clear_restoration()
+                            selected_area = None
+                            show_notice('warning', 'The saved rectangle could not be read. Draw it again and press Use drawn restoration area.', title='Please redraw the restoration area')
+                    if selected_area is not None:
+                        if st.session_state.soil_geometry_key != new_key or not isinstance(st.session_state.get('soil_analysis'), dict):
+                            st.session_state.soil_geometry_key = new_key
+                            st.session_state.restoration_plan = None
+                            if manual_soil:
+                                st.session_state.soil_analysis = unavailable_soil('USDA lookup skipped by user choice.')
+                            else:
+                                with st.spinner('Retrieving mapped soil conditions from USDA…'):
+                                    try:
+                                        response = soil_lookup_cached(new_key)
+                                        st.session_state.soil_analysis = (
+                                            response if isinstance(response, dict) else unavailable_soil(
+                                                'Unexpected USDA data format; choose soil moisture manually.')
+                                        )
+                                    except Exception:
+                                        logging.exception('EcoSite USDA soil lookup failed')
+                                        st.session_state.soil_analysis = unavailable_soil(
+                                            'USDA service temporarily unavailable; choose soil moisture manually.')
+                            # Prefill only when the USDA record has a supported moisture
+                            # classification. Avoid leaving an invalid widget value from
+                            # earlier parcels in session state.
+                            proposed = st.session_state.soil_analysis.get('moisture_estimate', 'unknown')
+                            st.session_state['plant_moisture'] = proposed if proposed in (
+                                'unknown', 'dry', 'average', 'wet') else 'unknown'
+                        current_soil = st.session_state.soil_analysis
+                        st.markdown('### Soil conditions for your restoration area')
+                        try:
+                            soil_summary_panel(current_soil)
+                        except Exception:
+                            logging.exception('EcoSite could not render the USDA soil panel')
+                            show_notice('warning',
+                                'The soil details could not be displayed. You can still choose soil moisture manually and continue with native-plant suggestions.',
+                                title='Soil display temporarily unavailable')
+                            current_soil = unavailable_soil('Soil display could not be rendered.')
+                        if not manual_soil and current_soil.get('status') in ('unavailable','partial'):
+                            if st.button('↻ Retry USDA soil lookup',key='retry_usda_soils'):
+                                soil_lookup_cached.clear()
+                                st.session_state.soil_geometry_key = None
+                                st.rerun()
+                        if current_soil.get('moisture_estimate') in ('dry','average','wet'):
+                            st.caption('The moisture choice below has been prefilled from USDA mapped drainage. Change it if field observations disagree.')
+                        else:
+                            st.caption('The soil map does not support a clear single moisture category here. Choose based on on-site observations.')
+                    else:
+                        show_notice('info', 'Draw a restoration rectangle in Step 4 to load USDA mapped soil texture, drainage, pH and a preliminary moisture estimate. You may still preview plants now.',title='Automatic soil lookup comes after drawing')
+
+                    st.markdown('### 3 · Choose native planting conditions')
+                    st.markdown('''**See specific plant names now.** Select the light and soil conditions of the possible planting area.
+                    If you are unsure, leave **Not checked yet**—the guide below will show Iowa examples grouped by conditions, not a site-specific prescription.''')
+                    light_label = {'unknown':'Not checked yet', 'sun':'Mostly full sun',
+                                   'shade':'Part shade or shade'}
+                    moisture_label = {'unknown':'Not checked yet', 'dry':'Dry or well drained',
+                                      'average':'Average / moderately moist', 'wet':'Moist to wet'}
+                    lcol, scol = st.columns(2)
+                    with lcol:
+                        plant_light = st.selectbox('Sun exposure', list(light_label),
+                            format_func=lambda v: light_label[v],key='plant_light',
+                            on_change=clear_restoration_plan_only)
+                    with scol:
+                        plant_moisture = st.selectbox('Soil moisture for planting (editable)', list(moisture_label),
+                            format_func=lambda v: moisture_label[v],key='plant_moisture',
+                            on_change=clear_restoration_plan_only)
+                    st.caption('Sunlight is user-observed. Moisture is prefilled from USDA drainage only when mapping is sufficiently complete; you may override it, and both must be confirmed on the ground.')
+                    confirm_iowa = st.checkbox(
+                        'I confirm the selected restoration area is in Iowa (helps if the location lookup fails)',
+                        value=False, key='plant_iowa_confirmation',
+                        on_change=clear_restoration_plan_only,
+                        help='An explicit confirmation can be used if reverse geocoding is unavailable. Confirmed locations in other states never get Iowa plant recommendations.',
+                    )
+                    # A sample reference library is available immediately for Iowa towns,
+                    # but this does not assert which species is right for a selected parcel.
+                    community_is_iowa = (st.session_state.state or '').casefold() == 'iowa'
+                    if community_is_iowa or confirm_iowa:
+                        st.markdown('''<section class="plant-starter"><h3>🌱 Iowa native plant examples</h3>
+                        <p>Browse real Iowa-native species now. Use the site conditions above to narrow the list.
+                        These are research examples—not a verified planting mix for a particular property.</p></section>''', unsafe_allow_html=True)
+                        if plant_light != 'unknown' and plant_moisture != 'unknown':
+                            matched = native_plant_shortlist('Iowa', plant_light, plant_moisture)
+                            st.markdown('<div class="plant-header">Plant candidates for the conditions you entered</div>', unsafe_allow_html=True)
+                            render_plant_cards(matched['items'])
+                        else:
+                            for group in iowa_reference_groups():
+                                st.markdown(f'<div class="plant-group-heading">{escape(group["label"])}</div>',
+                                            unsafe_allow_html=True)
+                                render_plant_cards(group['items'])
+                        st.markdown('**Plant references:** [Iowa DNR](https://www.iowadnr.gov/news-release/2025-05-07/adding-iowa-native-plants-landscaping-benefits-native-bees-and-butterflies) · [Iowa State University Extension — dry soils](https://yardandgarden.extension.iastate.edu/faq/what-native-perennials-grow-well-dry-soils) · [moist soils](https://yardandgarden.extension.iastate.edu/how-to/native-perennials-moist-wet-soils)')
+                        st.caption('For a final restoration report, select actual site conditions and analyze a restoration rectangle. A local ecologist should verify native range, soils, seed provenance, utilities, and any wetland restrictions.')
+                    else:
+                        show_notice('info', 'Detailed species examples are currently curated for Iowa. For other states, consult a local natural heritage program or Extension office; Iowa plants are not automatically appropriate elsewhere.',
+                                    title='Regional native-plant coverage')
+
+                    st.markdown('### 4 · Outline land to restore')
+                    center_geom = ensure_polygon(development['feature'])
+                    restoration_map = folium.Map(location=[center_geom.centroid.y, center_geom.centroid.x],
+                                                 zoom_start=14, tiles=None, control_scale=True)
+                    folium.TileLayer('OpenStreetMap', name='Street map', overlay=False, show=True).add_to(restoration_map)
+                    folium.TileLayer(
+                        tiles='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                        attr='Esri, Maxar, Earthstar Geographics and the GIS User Community',
+                        name='Satellite', overlay=False, show=False,
+                    ).add_to(restoration_map)
+                    add_usda_soil_layer(restoration_map)
+                    st.caption('Map layers: street map by default, satellite optional, and optional USDA soil map-unit boundaries. Zoom in and use the layers control to enable soil boundaries.')
+                    # Distinct outline colors, labels and explanatory controls improve clarity.
+                    folium.GeoJson(development['feature'], name='Proposed construction footprint',
+                                   style_function=lambda _: {'color':'#a32d3c','weight':4,
+                                                             'fillColor':'#d95161','fillOpacity':.22},
+                                   tooltip=f"Building footprint: {development['name']}").add_to(restoration_map)
+                    bounds = list(center_geom.bounds)
+                    if alternative:
+                        alt_geom = ensure_polygon(alternative['feature'])
+                        folium.GeoJson(alternative['feature'], name='Other candidate for restoration',
+                                       style_function=lambda _: {'color':'#2265a0','weight':4,
+                                                                 'fillColor':'#3383c4','fillOpacity':.16},
+                                       tooltip=f"Potential restoration site: {alternative['name']}").add_to(restoration_map)
+                        ab = alt_geom.bounds
+                        bounds = [min(bounds[0], ab[0]), min(bounds[1], ab[1]),
+                                  max(bounds[2], ab[2]), max(bounds[3], ab[3])]
+                    if st.session_state.restoration_geometry:
+                        restore_geom = ensure_polygon(st.session_state.restoration_geometry)
+                        folium.GeoJson(st.session_state.restoration_geometry, name='Selected restoration area',
+                                       style_function=lambda _: {'color':'#0b6e48','weight':4,
+                                                                 'fillColor':'#24a46c','fillOpacity':.35},
+                                       tooltip='Restoration area for preliminary review').add_to(restoration_map)
+                        rb = restore_geom.bounds
+                        bounds = [min(bounds[0], rb[0]), min(bounds[1], rb[1]),
+                                  max(bounds[2], rb[2]), max(bounds[3], rb[3])]
+                    restoration_map.fit_bounds([[bounds[1],bounds[0]],[bounds[3],bounds[2]]], padding=(40,40))
+                    Draw(export=False, draw_options={
+                        'polyline':False,'marker':False,'circle':False,'circlemarker':False,
+                        'polygon':False,
+                        'rectangle':{'shapeOptions':{'color':'#0b6e48'}},
+                    }, edit_options={'edit':False,'remove':False}).add_to(restoration_map)
+                    folium.LayerControl(collapsed=True).add_to(restoration_map)
                     try:
-                        placement = validate_restoration_area(
-                            development['feature'], area_feature, mode,
-                            alternative['feature'] if alternative else None)
-                        show_notice('success', f"Restoration rectangle selected: {placement['area_acres']:.2f} acres · approximately {placement['distance_from_build_m']} m from the construction footprint")
-                        if st.button('Analyze restoration opportunities', type='primary',
-                                     use_container_width=True, key='analyze_restoration'):
-                            with st.spinner('Checking the mapped vegetation and aquatic features…'):
-                                reuse_id = st.session_state.restoration_reuse_id
-                                if reuse_id and reuse_id == (alternative or {}).get('id'):
-                                    previous = st.session_state.results[reuse_id]
-                                    assessment = {
-                                        'area_acres': previous['area_acres'],
-                                        'land': previous['land'], 'wet': previous['wet'],
-                                        'issues': previous['issues'],
-                                        'analyzed_utc': previous['analyzed_utc'],
-                                    }
-                                else:
-                                    assessment = analyze_restoration_area(area_feature)
-                                # The actual selected restoration polygon can be far from
-                                # the searched town; reverse geocode its center for plant state.
-                                # If unavailable, do not attribute Iowa plant nativity to it.
-                                restoration_polygon = ensure_polygon(area_feature)
-                                try:
-                                    plant_state = state_at_coordinates(
-                                        restoration_polygon.centroid.y,
-                                        restoration_polygon.centroid.x)
-                                except (requests.RequestException, ValueError):
-                                    plant_state = None
-                                if plant_state is None and confirm_iowa:
-                                    plant_state = 'Iowa'  # explicit user-confirmed fallback
-                                plan = make_restoration_plan(
-                                    st.session_state.results[development_id], assessment,
-                                    placement, development_name=development['name'],
-                                    location_name=st.session_state.restoration_source_name,
-                                    plant_context={'state': plant_state,
-                                                   'sunlight':plant_light, 'soil_moisture':plant_moisture},
-                                )
-                                plan['soil_analysis'] = st.session_state.soil_analysis
-                                plan['soil_moisture_used'] = plant_moisture
-                                plan['soil_moisture_source'] = ('USDA prefill (user-editable)' if (
-                                    st.session_state.soil_analysis and
-                                    st.session_state.soil_analysis.get('moisture_estimate') == plant_moisture and
-                                    plant_moisture != 'unknown') else 'User selection or not determined')
-                                st.session_state.restoration_analysis = assessment
-                                st.session_state.restoration_plan = plan
-                            st.rerun()
-                        # A remote request or unexpected parsing problem is not a
-                        # user mistake; report what to try, not a raw traceback.
+                        restore_map_response = st_folium(restoration_map, height=390,
+                                                         use_container_width=True,
+                                                         key=f'restoration_map_v17_{mode}_{development_id}_{len(options)}',
+                                                         returned_objects=['last_active_drawing'])
                     except Exception as exc:
-                        show_helpful_error('restore', exc)
+                        logging.exception('EcoSite restoration map component failed')
+                        restore_map_response = None
+                        show_notice('warning', 'The drawing map is temporarily unavailable. Try reloading this page or choosing an unused candidate property for restoration.', title='Map temporarily unavailable')
+                    restored_drawn = safe_restoration_drawing_response(restore_map_response)
+                    b1,b2 = st.columns([2,1])
+                    with b1:
+                        if st.button('✓ Use drawn restoration area', use_container_width=True,
+                                     key='confirm_restoration_rectangle'):
+                            if not restored_drawn:
+                                show_notice('warning', 'Use the rectangle tool in the top-left of the map before clicking this button.')
+                            else:
+                                try:
+                                    feature = normalize_restoration_drawing(restored_drawn)
+                                    validate_restoration_area(
+                                        development['feature'], feature, mode,
+                                        alternative['feature'] if alternative else None)
+                                    st.session_state.restoration_geometry = feature
+                                    st.session_state.restoration_source_name = (
+                                        f"Part of {alternative['name']}" if alternative else
+                                        f"Nearby land by {development['name']}")
+                                    st.session_state.restoration_reuse_id = None
+                                    st.session_state.restoration_plan = None
+                                    st.session_state.restoration_analysis = None
+                                    st.rerun()
+                                except (ValueError, TypeError, AttributeError) as exc:
+                                    logging.exception('EcoSite rejected a restoration map drawing')
+                                    show_notice('warning', 'The selected drawing could not be interpreted as a valid restoration rectangle. Please clear it, draw a new rectangle, and select Use drawn restoration area.', title='Please redraw the restoration area')
+                                    with st.expander('Error type for support'):
+                                        st.code(type(exc).__name__)
+                    with b2:
+                        if st.button('Clear restoration area', use_container_width=True,
+                                     key='clear_restoration_area'):
+                            clear_restoration()
+                            st.rerun()
+                    st.caption('Red = proposed building footprint · Blue = alternate compared site · Green = restoration area. New plantings must be planned outside the building footprint; the map does not verify property ownership.')
 
-                plan = st.session_state.restoration_plan
-                if plan:
-                    st.divider()
-                    st.markdown('### 5 · Your preliminary restoration opportunity plan')
-                    acreage = f"{plan['restoration_acres']:.2f} acres"
-                    potential = (f"~{plan['estimated_modifiable_cover_acres']:.2f} acres" if
-                                 plan['estimated_modifiable_cover_acres'] is not None else 'Unknown')
-                    st.markdown(f'''<div class="meta-strip">
-                      <div class="restoration-stat"><div class="value">{escape(acreage)}</div><div class="label">Area explored</div><div class="description">User-selected restoration rectangle</div></div>
-                      <div class="restoration-stat"><div class="value">{escape(potential)}</div><div class="label">Potentially modifiable mapped cover</div><div class="description">Estimated turf/open developed + agricultural cover — not verified plantable area</div></div>
-                      <div class="restoration-stat"><div class="value">Not calculated</div><div class="label">Verified biodiversity offset</div><div class="description">Requires specialist evaluation and ecological equivalence</div></div>
-                    </div>''',unsafe_allow_html=True)
-                    st.markdown('**Possible actions to investigate**')
-                    if plan['development_mapped_natural_acres'] is not None:
-                        show_notice('info', 
-                            f"The construction footprint for **{plan['development_name']}** includes about "
-                            f"**{plan['development_mapped_natural_acres']:.2f} acres** of mapped natural/wetland cover. "
-                            'This cannot be directly balanced against potential planting acres: "acres restored" do not equal "acres of biodiversity loss offset."'
-                        )
-                    cards = []
-                    for action in plan['actions']:
-                        cards.append(f'''<article class="restoration-action"><span class="small-badge">{escape(action['step'])}</span>
-                            <h4>{escape(action['title'])}</h4><p>{escape(action['rationale'])}</p>
-                            <div class="verify"><strong>Check first:</strong> {escape(action['verify'])}</div></article>''')
-                    st.markdown(''.join(cards), unsafe_allow_html=True)
-                    st.markdown('### Soil-informed native plants to investigate')
-                    soil_used = plan.get('soil_analysis') or {}
-                    if soil_used.get('dominant'):
-                        unit = soil_used['dominant']
-                        st.caption(f"USDA mapped {unit.get('name') or 'soil'} ({unit.get('share_pct',0)}% of area). Drainage: {unit.get('drainage') or 'unknown'}; texture: {unit.get('texture') or 'unknown'}; estimated pH: {unit.get('ph') if unit.get('ph') is not None else 'unavailable'}. Moisture used for planting: {plan.get('soil_moisture_used','unknown')} ({plan.get('soil_moisture_source','user selected')}).")
-                        if unit.get('ph') is not None and not 5.5 <= unit['ph'] <= 8.0:
-                            show_notice('warning','The mapped pH is outside a common range for many garden species. Plant suitability cannot be confirmed using pH alone; check local ecological references and test the soil before choosing seed.',title='Confirm soil chemistry before planting')
-                    elif soil_used.get('status') == 'unavailable':
-                        st.caption('USDA soil data were unavailable. Plant ideas use the manually selected moisture category rather than a soil survey estimate.')
+                    area_feature = st.session_state.restoration_geometry
+                    if area_feature:
+                        try:
+                            placement = validate_restoration_area(
+                                development['feature'], area_feature, mode,
+                                alternative['feature'] if alternative else None)
+                            show_notice('success', f"Restoration rectangle selected: {placement['area_acres']:.2f} acres · approximately {placement['distance_from_build_m']} m from the construction footprint")
+                            if st.button('Analyze restoration opportunities', type='primary',
+                                         use_container_width=True, key='analyze_restoration'):
+                                with st.spinner('Checking the mapped vegetation and aquatic features…'):
+                                    reuse_id = st.session_state.restoration_reuse_id
+                                    if reuse_id and reuse_id == (alternative or {}).get('id'):
+                                        previous = st.session_state.results[reuse_id]
+                                        assessment = {
+                                            'area_acres': previous['area_acres'],
+                                            'land': previous['land'], 'wet': previous['wet'],
+                                            'issues': previous['issues'],
+                                            'analyzed_utc': previous['analyzed_utc'],
+                                        }
+                                    else:
+                                        assessment = analyze_restoration_area(area_feature)
+                                    # The actual selected restoration polygon can be far from
+                                    # the searched town; reverse geocode its center for plant state.
+                                    # If unavailable, do not attribute Iowa plant nativity to it.
+                                    restoration_polygon = ensure_polygon(area_feature)
+                                    try:
+                                        plant_state = state_at_coordinates(
+                                            restoration_polygon.centroid.y,
+                                            restoration_polygon.centroid.x)
+                                    except (requests.RequestException, ValueError):
+                                        plant_state = None
+                                    if plant_state is None and confirm_iowa:
+                                        plant_state = 'Iowa'  # explicit user-confirmed fallback
+                                    plan = make_restoration_plan(
+                                        st.session_state.results[development_id], assessment,
+                                        placement, development_name=development['name'],
+                                        location_name=st.session_state.restoration_source_name,
+                                        plant_context={'state': plant_state,
+                                                       'sunlight':plant_light, 'soil_moisture':plant_moisture},
+                                    )
+                                    plan['soil_analysis'] = st.session_state.soil_analysis
+                                    plan['soil_moisture_used'] = plant_moisture
+                                    plan['soil_moisture_source'] = ('USDA prefill (user-editable)' if (
+                                        st.session_state.soil_analysis and
+                                        st.session_state.soil_analysis.get('moisture_estimate') == plant_moisture and
+                                        plant_moisture != 'unknown') else 'User selection or not determined')
+                                    st.session_state.restoration_analysis = assessment
+                                    st.session_state.restoration_plan = plan
+                                st.rerun()
+                            # A remote request or unexpected parsing problem is not a
+                            # user mistake; report what to try, not a raw traceback.
+                        except Exception as exc:
+                            show_helpful_error('restore', exc)
 
-                    planting = plan['native_plant_guidance']
-                    st.markdown(f'<div class="plant-guidance"><strong>Planting guidance:</strong> {escape(planting["note"])}</div>',unsafe_allow_html=True)
-                    if planting['items']:
-                        st.markdown('<div class="plant-header">Iowa native-plant shortlist · verify locally before buying seed or planting</div>',unsafe_allow_html=True)
-                        render_plant_cards(planting['items'])
-                    if not planting['items'] and planting['state'].casefold() == 'iowa':
-                        show_notice('info', 'To add specific Iowa species to this restoration plan and printable report, choose both sunlight and soil moisture in Step 3, then select Analyze restoration opportunities again.',
-                                    title='Specific plant list not yet selected')
-                    elif not planting['items']:
-                        show_notice('info', 'No location-specific species were assigned. Verify that the restoration area is in Iowa, or ask local specialists for native species appropriate to your state.',
-                                    title='Plant region not verified')
-                    if planting['sources']:
-                        with st.expander('Plant sources and verification guidance'):
-                            for source in planting['sources']:
-                                st.markdown(f'- [{source["title"]}]({source["url"]})')
-                            st.caption('Use locally sourced native seed, protect intact ecosystems, and ask a local land manager or conservation biologist to approve the final species mix.')
-                    show_limits(plan['warnings'])
-                    if plan['issues']:
-                        show_notice('warning', 'Some map services were unavailable. Restoration actions are preliminary and may be incomplete.')
-                        with st.expander('Technical map-service details (for support)'):
-                            st.json(plan['issues'])
-                    st.download_button('↓ Download restoration plan (.md)', plan_markdown(plan),
-                                       file_name='ecosite_restoration_opportunity_plan.md',
-                                       mime='text/markdown', use_container_width=True)
-                    st.caption('Sources: USGS land cover, USFWS aquatic map, USDA NRCS SSURGO/Soil Data Access, Iowa plant references, SER (2026), and IUCN. Soil estimates and planting suggestions are not field verified or certified offsets.')
+                    plan = st.session_state.restoration_plan
+                    if plan:
+                        st.divider()
+                        st.markdown('### 5 · Your preliminary restoration opportunity plan')
+                        acreage = f"{plan['restoration_acres']:.2f} acres"
+                        potential = (f"~{plan['estimated_modifiable_cover_acres']:.2f} acres" if
+                                     plan['estimated_modifiable_cover_acres'] is not None else 'Unknown')
+                        st.markdown(f'''<div class="meta-strip">
+                          <div class="restoration-stat"><div class="value">{escape(acreage)}</div><div class="label">Area explored</div><div class="description">User-selected restoration rectangle</div></div>
+                          <div class="restoration-stat"><div class="value">{escape(potential)}</div><div class="label">Potentially modifiable mapped cover</div><div class="description">Estimated turf/open developed + agricultural cover — not verified plantable area</div></div>
+                          <div class="restoration-stat"><div class="value">Not calculated</div><div class="label">Verified biodiversity offset</div><div class="description">Requires specialist evaluation and ecological equivalence</div></div>
+                        </div>''',unsafe_allow_html=True)
+                        st.markdown('**Possible actions to investigate**')
+                        if plan['development_mapped_natural_acres'] is not None:
+                            show_notice('info', 
+                                f"The construction footprint for **{plan['development_name']}** includes about "
+                                f"**{plan['development_mapped_natural_acres']:.2f} acres** of mapped natural/wetland cover. "
+                                'This cannot be directly balanced against potential planting acres: "acres restored" do not equal "acres of biodiversity loss offset."'
+                            )
+                        cards = []
+                        for action in plan['actions']:
+                            cards.append(f'''<article class="restoration-action"><span class="small-badge">{escape(action['step'])}</span>
+                                <h4>{escape(action['title'])}</h4><p>{escape(action['rationale'])}</p>
+                                <div class="verify"><strong>Check first:</strong> {escape(action['verify'])}</div></article>''')
+                        st.markdown(''.join(cards), unsafe_allow_html=True)
+                        st.markdown('### Soil-informed native plants to investigate')
+                        soil_used = plan.get('soil_analysis') or {}
+                        if isinstance(soil_used.get('dominant'), dict):
+                            unit = soil_used['dominant']
+                            st.caption(f"USDA mapped {unit.get('name') or 'soil'} ({unit.get('share_pct',0)}% of area). Drainage: {unit.get('drainage') or 'unknown'}; texture: {unit.get('texture') or 'unknown'}; estimated pH: {unit.get('ph') if unit.get('ph') is not None else 'unavailable'}. Moisture used for planting: {plan.get('soil_moisture_used','unknown')} ({plan.get('soil_moisture_source','user selected')}).")
+                            ph_value = _usable_number(unit.get('ph'))
+                            if ph_value is not None and not 5.5 <= ph_value <= 8.0:
+                                show_notice('warning','The mapped pH is outside a common range for many garden species. Plant suitability cannot be confirmed using pH alone; check local ecological references and test the soil before choosing seed.',title='Confirm soil chemistry before planting')
+                        elif soil_used.get('status') == 'unavailable':
+                            st.caption('USDA soil data were unavailable. Plant ideas use the manually selected moisture category rather than a soil survey estimate.')
+
+                        planting = plan.get('native_plant_guidance')
+                        if not isinstance(planting, dict):
+                            planting = {'note': 'Native-plant suggestions could not be loaded. Reanalyze the restoration area after checking sunlight and moisture.',
+                                        'items': [], 'state': 'Not confirmed', 'sources': []}
+                        planting.setdefault('note', 'Confirm site conditions before selecting plants.')
+                        planting['items'] = planting.get('items') if isinstance(planting.get('items'), list) else []
+                        planting['sources'] = planting.get('sources') if isinstance(planting.get('sources'), list) else []
+                        st.markdown(f'<div class="plant-guidance"><strong>Planting guidance:</strong> {escape(planting["note"])}</div>',unsafe_allow_html=True)
+                        if planting['items']:
+                            st.markdown('<div class="plant-header">Iowa native-plant shortlist · verify locally before buying seed or planting</div>',unsafe_allow_html=True)
+                            render_plant_cards(planting['items'])
+                        if not planting['items'] and str(planting.get('state') or '').casefold() == 'iowa':
+                            show_notice('info', 'To add specific Iowa species to this restoration plan and printable report, choose both sunlight and soil moisture in Step 3, then select Analyze restoration opportunities again.',
+                                        title='Specific plant list not yet selected')
+                        elif not planting['items']:
+                            show_notice('info', 'No location-specific species were assigned. Verify that the restoration area is in Iowa, or ask local specialists for native species appropriate to your state.',
+                                        title='Plant region not verified')
+                        if planting['sources']:
+                            with st.expander('Plant sources and verification guidance'):
+                                for source in planting['sources']:
+                                    st.markdown(f'- [{source["title"]}]({source["url"]})')
+                                st.caption('Use locally sourced native seed, protect intact ecosystems, and ask a local land manager or conservation biologist to approve the final species mix.')
+                        show_limits(plan['warnings'])
+                        if plan['issues']:
+                            show_notice('warning', 'Some map services were unavailable. Restoration actions are preliminary and may be incomplete.')
+                            with st.expander('Technical map-service details (for support)'):
+                                st.json(plan['issues'])
+                        st.download_button('↓ Download restoration plan (.md)', plan_markdown(plan),
+                                           file_name='ecosite_restoration_opportunity_plan.md',
+                                           mime='text/markdown', use_container_width=True)
+                        st.caption('Sources: USGS land cover, USFWS aquatic map, USDA NRCS SSURGO/Soil Data Access, Iowa plant references, SER (2026), and IUCN. Soil estimates and planting suggestions are not field verified or certified offsets.')
+        except Exception as exc:
+            # Do not let an unpredictable soil map record break the entire website.
+            # Server logs retain the traceback; the public UI displays no secrets.
+            error_id = uuid.uuid4().hex[:8].upper()
+            logging.exception('EcoSite restoration rendering failed; reference %s', error_id)
+            show_notice(
+                'warning',
+                'The restoration step could not finish, but your selected construction sites remain saved. '
+                'Try reloading the page or use the manual soil-moisture option. '
+                f'If this continues, open Streamlit Manage app → Logs and search for reference {error_id}. '
+                'Share the traceback without private information so we can identify the exact failure.',
+                title='Restoration step needs attention',
+            )
+            with st.expander('Technical reference for support (no personal data)'):
+                st.code(f'Error type: {type(exc).__name__}\nSupport reference: {error_id}')
+            if st.button('Continue without automatic USDA soil information',
+                         key='recover_soil_manual', use_container_width=True):
+                # Don't assign to the checkbox's widget key after that widget was
+                # already instantiated: Streamlit forbids doing so. A deferred
+                # request is applied at the start of the next rendering pass.
+                st.session_state['soil_manual_requested'] = True
+                st.session_state.soil_geometry_key = None
+                st.session_state.soil_analysis = unavailable_soil('Manual soil conditions selected after a rendering problem.')
+                st.rerun()
     else:
         st.caption('Restoration planning is optional. Open it only after comparing potential construction locations.')
 
